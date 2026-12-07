@@ -147,11 +147,12 @@ fn compute() -> Int {
     out << "\n  return ";
     write_expression(out, parsed.module, *function.body.front().value);
     out << '\n';
-    EXPECT_EQ(out.str(),
-              R"(alias Callback (async-fn (nullable (String)) (Array (Array (Int))) (Bool))
+    const std::string_view expected =
+        R"(alias Callback (async-fn (nullable (String)) (Array (Array (Int))) (Bool))
 function compute (Int)
   return (binary "??" (binary "+" (binary "**" (integer "2") (binary "**" (integer "3") (integer "2"))) (safe-member "value" (call "fetch"))) (integer "0"))
-)");
+)";
+    EXPECT_EQ(out.str(), expected);
 }
 
 TEST(ParserSnapshotTest, RetainsSurvivingNodesAndDiagnosticOrder) {
@@ -182,7 +183,7 @@ fn after() { return }
         out << "function " << function.name.text << '\n';
         write_recovered_body(out, parsed.module, function.body, "  ");
     }
-    EXPECT_EQ(out.str(), R"(1:25-1:26 expected an identifier
+    const std::string_view expected = R"(1:25-1:26 expected an identifier
 3:26-3:27 expected ':'
 5:14-5:21 expected '=>'
 function run
@@ -192,7 +193,8 @@ function run
       (call "println" (integer "2"))
 function after
   return
-)");
+)";
+    EXPECT_EQ(out.str(), expected);
 }
 
 TEST(ParserSnapshotTest, DistinguishesMapLiteralFromStatementBlock) {
@@ -218,12 +220,12 @@ TEST(ParserSnapshotTest, DistinguishesMapLiteralFromStatementBlock) {
     write_expression(out, parsed.module, *body[0].value);
     out << "\nblock\n";
     write_recovered_body(out, parsed.module, body[1].body, "  ");
-    EXPECT_EQ(
-        out.str(),
+    const std::string_view expected =
         R"(bind table (map "{" (string "\"ready\"") (array "[" (integer "1")) (string "\"done\"") (set "Set" (integer "2")))
 block
   (call "println" (integer "0"))
-)");
+)";
+    EXPECT_EQ(out.str(), expected);
 }
 
 TEST(ParserSnapshotTest, ReportsUnterminatedBlockAtEndOfFile) {
@@ -257,9 +259,9 @@ TEST(ParserSnapshotTest, SpacedConditionalAndPostfixPropagationHaveDistinctTrees
 
     std::ostringstream out;
     write_expression(out, parsed.module, binding.value.value());
-    EXPECT_EQ(
-        out.str(),
-        R"((lambda "=>" (param item (Int)) (conditional "?" (type-test "is" (Int) (name "item")) (propagate "?" (call "read" (name "item"))) (conditional "?" (bool "false") (integer "1") (integer "0")))))");
+    const std::string_view expected =
+        R"((lambda "=>" (param item (Int)) (conditional "?" (type-test "is" (Int) (name "item")) (propagate "?" (call "read" (name "item"))) (conditional "?" (bool "false") (integer "1") (integer "0")))))";
+    EXPECT_EQ(out.str(), expected);
 }
 
 TEST(ParserSnapshotTest, ParsesAssociatedTypesAndContinuesAfterMalformedMember) {
