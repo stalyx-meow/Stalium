@@ -100,11 +100,11 @@ structured concurrency work.
 
 The developer tools include HIR, MIR and LLVM IR dumps and a native test
 runner that discovers `*.test.stl` files. The CI matrix has been configured for
-macOS, Linux, and the Windows front end. Hosted verification is pending.
+macOS, Linux, and the Windows front end. Hosted verification passed.
 
 ## Release gates
 - [x] ST-090 Language conformance suite.
-- [ ] ST-091 Cross-platform CI.
+- [x] ST-091 Cross-platform CI.
 - [x] ST-092 Reproducible clean build.
 - [x] ST-093 Versioned language/package compatibility policy.
 
@@ -116,5 +116,4 @@ ST-093 specifies language and source package compatibility in
 [COMPATIBILITY.md](docs/COMPATIBILITY.md) and reports it through the compiler CLI.
 
 ST-091 has a release workflow for macOS ARM64 and Linux x64 native builds and
-Windows x64 front-end coverage. The hosted matrix still needs a successful
-run.
+Windows x64 front-end coverage. [GitHub Actions run 47786042969, attempt 2](https://github.com/stalyx-meow/Stalium/actions/runs/47786042969/attempts/2) passed all three jobs on `c757ff0`.

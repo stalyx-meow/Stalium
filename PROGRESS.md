@@ -30,8 +30,12 @@ passed 54/54 on macOS ARM64 with Apple Clang 21.0.0, CMake 3.31.10, Ninja
 | `cmake --build --preset dev --target lint` | Exited 0 with 1,897 advisory warning lines. |
 | `ruby -e 'require "psych"; abort unless Psych.parse_file(".github/workflows/ci.yml")'` | Workflow YAML parsed locally. |
 
-ST-091 remains open pending successful macOS, Linux and Windows jobs on
-GitHub Actions.
+ST-091 passed on `c757ff0`. The macOS ARM64 job passed native tests, formatting
+and the clean installation comparison. The Linux x64 job passed native tests
+and clang-tidy. The Windows x64 MSVC job passed the front-end and runtime unit
+test profile. The macOS runner was cancelled while queued on the first
+attempt, then completed successfully on retry.
+[GitHub Actions run 47786042969, attempt 2](https://github.com/stalyx-meow/Stalium/actions/runs/47786042969/attempts/2).
 
 ## ST-055 and ST-056 acceptance
 
