@@ -1,0 +1,24 @@
+import math.{increment as step}
+
+use distinct Count = Int
+
+enum State<T> { Empty, Ready(T) }
+
+class Box<T> {
+    value: T
+    init(value: T) { this.value = value }
+    fn read() -> T { return this.value }
+}
+
+async fn read(value: State<Count>) -> Int {
+    match (value) {
+        Empty => { return 0 }
+        Ready(count) => { return step(count as Int) }
+    }
+}
+
+async fn main() {
+    const box = Box(41 as Count)
+    const value: State<Count> = State.Ready(box.read())
+    println(await read(value))
+}

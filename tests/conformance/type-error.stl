@@ -1,0 +1,4 @@
+use distinct Count = Int
+fn main() {
+    const count: Count = 10
+}

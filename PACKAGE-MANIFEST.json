@@ -1,0 +1,15 @@
+{
+  "name": "Stalium Codex Startup Package",
+  "version": "1.1.0",
+  "language": "Stalium",
+  "compiler_implementation": "C++20",
+  "build_system": "CMake + Ninja",
+  "backend": "LLVM",
+  "status": "language design baseline and C++20 compiler bootstrap scaffold",
+  "notes": [
+    "This package supersedes the Rust-based v1.0 package.",
+    "No compiler feature is claimed implemented.",
+    "Historical decision outcomes are recorded without inventing missing option details.",
+    "Open semantic issues are tracked in docs/OPEN_ISSUES.md."
+  ]
+}

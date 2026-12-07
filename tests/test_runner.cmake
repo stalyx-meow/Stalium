@@ -1,0 +1,22 @@
+set(work "${CMAKE_CURRENT_BINARY_DIR}/test-runner")
+file(REMOVE_RECURSE "${work}")
+file(MAKE_DIRECTORY "${work}/nested" "${work}/empty")
+file(WRITE "${work}/helper.stl" "invalid file ignored during discovery\n")
+file(WRITE "${work}/b.test.stl" "fn main() {}\n")
+file(WRITE "${work}/nested/a.test.stl" "fn main() { println(42) }\n")
+
+function(expect path status output errors)
+  execute_process(COMMAND "${COMPILER}" test "${path}"
+    RESULT_VARIABLE actual OUTPUT_VARIABLE out ERROR_VARIABLE error)
+  if(NOT actual STREQUAL status OR NOT out MATCHES "${output}" OR NOT error MATCHES "${errors}")
+    message(FATAL_ERROR "test ${path}: exit ${actual}, stdout=[${out}], stderr=[${error}]")
+  endif()
+endfunction()
+
+expect("${work}" 0 "^PASS b[.]test[.]stl\n42\nPASS nested/a[.]test[.]stl\n2/2 tests passed\n$" "^$")
+expect("${work}/nested/a.test.stl" 0 "^42\nPASS a[.]test[.]stl\n1/1 tests passed\n$" "^$")
+expect("${work}/empty" 2 "^$" "no [*][.]test[.]stl files")
+expect("${work}/missing" 2 "^$" "cannot access test path")
+file(WRITE "${work}/a.test.stl" "fn main() -> Int { return 12 }\n")
+file(WRITE "${work}/c.test.stl" "fn main() { println(missing) }\n")
+expect("${work}" 1 "^FAIL a[.]test[.]stl [(]exit 12[)]\nPASS b[.]test[.]stl\nFAIL c[.]test[.]stl [(]exit 1[)]\n42\nPASS nested/a[.]test[.]stl\n2/4 tests passed\n$" "unknown name")

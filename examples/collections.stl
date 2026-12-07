@@ -1,0 +1,9 @@
+fn main() {
+    const values: Int[] = [1, 2, 3]
+    const scores: Map<String, Int> = {"Ada": 100, "Grace": 98}
+    const tags: Set<String> = Set {"compiler", "runtime"}
+
+    println(values)
+    println(scores)
+    println(tags)
+}

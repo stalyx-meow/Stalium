@@ -1,0 +1,120 @@
+# Stalium Tasks
+
+Statuses: TODO, IN_PROGRESS, BLOCKED, DONE.
+
+## M0 — C++ bootstrap
+- [x] ST-001 Inspect clang++/g++ version, CMake, Ninja, LLVM, and host triple.
+- [x] ST-002 Verify and repair CMake target graph and presets.
+- [x] ST-003 Implement SourceFile, SourcePosition, SourceSpan.
+- [x] ST-004 Implement structured diagnostics and source rendering.
+- [x] ST-005 Implement token model and `staliumc tokens <file>`.
+- [x] ST-006 Implement `staliumc check <file>` lexical validation path.
+- [x] ST-007 Establish GoogleTest dependency strategy and initial tests.
+- [x] ST-008 Add clang-format configuration and format-check target.
+- [x] ST-009 Add clang-tidy target when tool is available.
+
+M0 acceptance evidence is recorded in [PROGRESS.md](PROGRESS.md#validation-evidence).
+
+## M1 — Lexer
+- [x] ST-010 Token enum and token spans.
+- [x] ST-011 Identifier and keyword recognition.
+- [x] ST-012 Longest-match operators.
+- [x] ST-013 Numeric literals and separators.
+- [x] ST-014 String/character literals and escapes.
+- [x] ST-015 Line, nested block, and doc comments.
+- [x] ST-016 Lexer golden and malformed-input tests.
+
+M1 lexical conformance is complete. The native compiler implements selected
+features in later phases, including transparent aliases from ST-045. See
+[PROGRESS.md](PROGRESS.md).
+
+## M2 — Parser
+- [x] ST-020 AST definitions.
+- [x] ST-021 Type parser including `T[]`, `T?`, generic arguments.
+- [x] ST-022 Declaration parser.
+- [x] ST-023 Statement/control-flow parser.
+- [x] ST-024 Pratt expression parser.
+- [x] ST-025 Map/Set/Array literal parsing and ambiguity tests.
+- [x] ST-026 Error recovery and parser snapshots.
+
+The M2 syntax baseline passes the parser acceptance suite. It covers
+source spans, declarations, compound types, control-flow headers, match
+patterns, Pratt precedence, and recovery snapshots. All checked-in
+examples pass the parse command. See [PROGRESS.md](PROGRESS.md) for the
+three build configurations and [SYNTAX.md](docs/SYNTAX.md) for syntax rules.
+
+## M3 — Semantics
+- [x] ST-030 Scope and symbol table.
+- [x] ST-031 Module/import resolution including `as`.
+- [x] ST-032 Duplicate and unresolved symbol diagnostics.
+- [x] ST-033 Function signature validation.
+
+M3 completion covers the implemented native declaration surface. Generic,
+nominal and overload semantics remain in M4.
+
+## M4 — Type system
+- [x] ST-040 Canonical type representation.
+- [x] ST-041 Primitive and nullable types.
+- [x] ST-042 Option/Result identities.
+- [x] ST-043 Array/Map/Set typing.
+- [x] ST-044 Class/Enum/Interface nominal typing.
+- [x] ST-045 Type aliases and distinct types.
+- [x] ST-046 Generic constraints and variance.
+- [x] ST-047 Overload resolution.
+
+M4 type checking covers canonical structural and nominal instances,
+fixed-width primitives, nullable references, algebraic values, collections,
+nominal members, concrete associated types, aliases, and constrained
+generics. User-defined generic parameters and overload resolution are
+checked across declarations and calls. Source diagnostics gate operations
+whose native layout or lowering is pending. Further work on dependent
+associated type projections, nested patterns, native layouts, and
+constructor initialization guarantees is tracked in the design register.
+
+## M5+ — Backend and runtime
+- [x] ST-050 Typed HIR.
+- [x] ST-051 MIR CFG and verifier.
+- [x] ST-052 LLVM C++ API version/toolchain spike.
+- [x] ST-053 Basic code generation and linking.
+- [x] ST-054 Runtime ABI and allocation.
+- [x] ST-055 GC roots, safepoints, stack maps, write barriers.
+- [x] ST-056 Async/task lowering and executor integration.
+
+ST-050 and ST-051 expose deterministic HIR and verified MIR dumps.
+Native specialization covers generic free functions, supported generic classes
+and methods, synchronous function references, and synchronous function and
+method defaults. ST-053 emits DWARF line tables and native layouts for
+supported Option, Result, payload Enum and Class values.
+
+ST-055 delivers precise root frames, allocation safepoints, LLVM stack-map
+records, and write barriers for managed fields, including nested algebraic
+fields in concrete and generic classes. The nonmoving generational collector
+scans registered root frames and traces compiler-emitted field offsets.
+Moving and concurrent collection remain separate M8 work.
+
+ST-056 delivers lazy native Task<T> layouts and expression-level await
+lowering. The single-threaded executor advances dependencies iteratively.
+The collector retains pending arguments, suspended roots, and cached result
+roots. Worker scheduling, cancellation, and task groups remain tracked as
+structured concurrency work.
+
+The developer tools include HIR, MIR and LLVM IR dumps and a native test
+runner that discovers `*.test.stl` files. The CI matrix has been configured for
+macOS, Linux, and the Windows front end. Hosted verification is pending.
+
+## Release gates
+- [x] ST-090 Language conformance suite.
+- [ ] ST-091 Cross-platform CI.
+- [x] ST-092 Reproducible clean build.
+- [x] ST-093 Versioned language/package compatibility policy.
+
+ST-090 runs the source and native conformance profiles alongside the compiler,
+runtime and integration regression suites. ST-092 verifies two independent
+Release builds and compares the installed compiler, runtime archive, sample
+IR and native executable.
+ST-093 specifies language and source package compatibility in
+[COMPATIBILITY.md](docs/COMPATIBILITY.md) and reports it through the compiler CLI.
+
+ST-091 has a release workflow for macOS ARM64 and Linux x64 native builds and
+Windows x64 front-end coverage. The hosted matrix still needs a successful
+run.

@@ -1,0 +1,11 @@
+/target
+/build
+/dist
+*.ll
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+.DS_Store
