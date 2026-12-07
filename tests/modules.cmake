@@ -38,6 +38,7 @@ fn main() {
 function(expect command name expected_status expected_output expected_error)
   execute_process(COMMAND "${COMPILER}" "${command}" "${root}/${name}.stl"
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  string(REPLACE "\\" "/" error "${error}")
   if(NOT status STREQUAL expected_status OR NOT output MATCHES "${expected_output}"
       OR NOT error MATCHES "${expected_error}")
     message(FATAL_ERROR "${name}: exit ${status}, stdout=[${output}], stderr=[${error}]")

@@ -7,7 +7,10 @@ function(expect_cli command input expected_result expected_out expected_err)
   endif()
 endfunction()
 
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/m0-invalid.stl" "ok\r\n$ \"open\nnext\n")
+# configure_file writes the requested newline bytes on every host.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/m0-invalid.in" "ok\n$ \"open\nnext\n")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/m0-invalid.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/m0-invalid.stl" @ONLY NEWLINE_STYLE CRLF)
 set(invalid "${CMAKE_CURRENT_BINARY_DIR}/m0-invalid.stl")
 foreach(example IN ITEMS hello import_alias collections)
   expect_cli(tokens "${EXAMPLES}/${example}.stl" 0 "EndOfFile" "^$")
