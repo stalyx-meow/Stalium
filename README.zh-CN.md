@@ -1,0 +1,76 @@
+# Stalium
+
+**面向系统软件与通用应用的现代编程语言。**
+
+[简体中文](README.zh-CN.md) · [English](README.md) · [中文手册](docs/LANGUAGE_GUIDE.zh-CN.md)
+
+Stalium 是一门静态强类型的通用编程语言，面向系统软件和通用应用开发。源码使用 `.stl` 扩展名，由 `staliumc` 检查、编译和运行。当前语言基线为 **0.1.0**，编译器和运行时以 C++20 实现，原生后端使用 LLVM。
+
+**平台支持**　macOS ARM64 和 Linux x86-64 支持原生构建与运行。Windows x64 支持词法、语法和类型检查，以及 HIR、MIR、LLVM IR 查看。 [发布验证](PROGRESS.md) · [版本兼容政策](docs/COMPATIBILITY.md)
+
+### 快速上手
+
+准备 C++20 编译器、CMake 3.25 或更新版本及 Ninja。原生运行还需要主机 Clang。 [构建与离线依赖](cmake/README.md)
+
+在仓库根目录构建。
+
+```sh
+cmake --preset release
+cmake --build --preset release
+```
+
+将示例保存为 `main.stl`。
+
+```stalium
+fn sum(values: Int[]) -> Int {
+    total: Int = 0
+    for (value in values) {
+        total += value
+    }
+    return total
+}
+
+fn main() {
+    const values = [10, 20, 12]
+    println(sum(values))
+}
+```
+
+在 macOS 或 Linux 上检查并运行程序。程序会输出 `42`。
+
+```sh
+build/release/compiler/staliumc check main.stl
+build/release/compiler/staliumc run main.stl
+```
+
+### 已实现
+
+| 领域 | 当前可用功能 |
+| --- | --- |
+| 类型与控制流 | 基本类型、局部类型推断、`const`、`use` 和 `use distinct`、可空引用、函数重载、默认参数、条件、循环和穷尽匹配 |
+| 泛型与对象 | 泛型函数、方法、可原生实例化的泛型类和载荷枚举。类支持构造、字段读写和具体方法调用。前端检查接口约束、型变和关联类型 |
+| 集合与结果 | 原生支持读取 `Array<Int>`、`Map<String, Int>` 和 `Set<String>`，以及后端可表示载荷的 `Option<T>`、`Result<T, E>` 和 `?` 错误传播 |
+| 模块 | 多文件编译、分组导入、导入别名和 `public` 可见性 |
+| 运行时 | 非移动分代 GC、精确根和写屏障。惰性 `Task<T>` 支持表达式内挂起、恢复和结果缓存，使用单线程执行器 |
+| 清理与互操作 | `defer` 支持正常退出、`return`、`break` 和 `continue`。`unsafe` 块支持直接调用已链接的标量 C ABI 函数 |
+| 开发工具 | `tokens`、`parse`、`check`、HIR/MIR/LLVM IR 输出、`build`、`run`、`test`，以及原生源码行号元数据 |
+
+### 待实现
+
+| 领域 | 后续工作 |
+| --- | --- |
+| 类型与表达式 | 通用集合的原生布局、数组和 Map 的原生索引写入、类继承布局和动态分派、接口分派、原生闭包、嵌套与守卫模式 |
+| 运行时与系统能力 | 移动和并发 GC、任务组、取消、工作线程调度、线程和异步 I/O |
+| 错误处理与互操作 | 异常解栈、跨活动 `defer` 的 `Result` 错误传播、原始指针和更完整的 C ABI 类型支持 |
+| 标准库与工具 | 文件、时间、网络等标准库模块，格式化器、LSP、完整调试器集成、包管理和增量构建 |
+| 平台 | Windows 原生链接与执行、更多目标平台的验证 |
+
+[中文手册](docs/LANGUAGE_GUIDE.zh-CN.md) · [路线图](ROADMAP.md) · [开放问题](docs/OPEN_ISSUES.md)
+
+### 项目资料
+
+- [语言规范](docs/LANGUAGE_SPEC.md) · [语法参考](docs/SYNTAX.md)
+- [编译器架构](docs/COMPILER_ARCHITECTURE.md) · [任务清单](TASKS.md)
+- [验收标准](docs/ACCEPTANCE_CRITERIA.md) · [持续集成](https://github.com/stalyx-meow/Stalium/actions)
+
+由 Stalyx 设计，按 [MIT 许可证](https://github.com/stalyx-meow/Stalium/blob/main/LICENSE) 发布。

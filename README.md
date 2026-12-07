@@ -1,84 +1,76 @@
 # Stalium
 
-**Stalium — A Modern Systems Programming Language**
+**A modern language for systems and beyond.**
 
-Designed by Stalyx.
+[English](README.md) · [简体中文](README.zh-CN.md) · [English manual](docs/LANGUAGE_GUIDE.md)
 
-This is the Codex-ready engineering baseline for Stalium. It includes the language design baseline, C++ compiler/runtime architecture, CMake project scaffold, decision register, roadmap, tasks, acceptance criteria, and project-specific agent skills.
+Stalium is a statically and strongly typed general-purpose language for systems software and applications. Write source in `.stl` files and use `staliumc` to check, compile, and run it. The current language baseline is **0.1.0**. The compiler and runtime are written in C++20, and the native backend uses LLVM.
 
-> Status: native compiler for a multi-file Stalium subset on macOS ARM64.
+**Platforms**　macOS ARM64 and Linux x86-64 support native build and execution. Windows x64 supports lexing, parsing, type checking, and inspection of HIR, MIR, and LLVM IR. [Release verification](PROGRESS.md) · [Compatibility policy](docs/COMPATIBILITY.md)
 
-[中文语言手册](docs/LANGUAGE_GUIDE.zh-CN.md)
+### Quick start
 
-## Technology baseline
+Build from source with a C++20 compiler, CMake 3.25 or later, and Ninja. Native execution also needs host Clang. [Build and offline dependency instructions](cmake/README.md)
 
-- Compiler implementation: **C++20**
-- Build system: **CMake + Ninja**
-- Backend: **LLVM**
-- Runtime: custom Stalium Runtime, implemented in C++20
-- Tests: GoogleTest (installed package or verified 1.17.0 source archive)
-- Formatting: clang-format
-- Static analysis: clang-tidy
-- Initial host: macOS ARM64
-- Initial portability targets: Linux x86-64, then Windows x86-64 and other LLVM-supported targets
-- Source extension: `.stl` (provisional)
-- Compiler command: `staliumc` (provisional)
-- Package manager command: `stpm` (provisional)
-
-## Quick start
-
-1. Read `AGENTS.md`.
-2. Read `docs/LANGUAGE_SPEC.md`, `docs/DECISIONS.md`, `docs/OPEN_ISSUES.md`, and `docs/COMPILER_ARCHITECTURE.md`.
-3. Inspect installed C++ compiler, CMake, Ninja, and LLVM versions.
-4. Configure with `cmake --preset dev` after checking the preset/toolchain requirements.
-5. Start with the earliest incomplete task in `TASKS.md`.
-
-### Build and run Stalium
+Build from the repository root.
 
 ```sh
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev --output-on-failure
-
-build/dev/compiler/staliumc tokens examples/hello.stl
-build/dev/compiler/staliumc parse examples/collections.stl
-build/dev/compiler/staliumc check examples/hello.stl
-build/dev/compiler/staliumc hir examples/hello.stl
-build/dev/compiler/staliumc mir examples/hello.stl
-build/dev/compiler/staliumc llvm examples/hello.stl
-build/dev/compiler/staliumc run examples/hello.stl
-build/dev/compiler/staliumc build examples/hello.stl -o build/hello
-./build/hello
+cmake --preset release
+cmake --build --preset release
 ```
 
-`parse` checks syntax only. `check` also runs name resolution and type checking.
-`hir` dumps typed declarations. `mir` dumps verified native control flow.
-`llvm` emits LLVM IR with source line metadata. `build`
-produces a native executable and defaults to the input name without its
-extension (or with `.out` appended for extensionless input). `run` compiles
-to a scratch directory and returns the program's exit status. The native
-driver uses host clang to compile LLVM IR and link by default. The optional
-LLVM 21.1 SDK backend emits the object in process. The front end can build
-without the SDK or native driver tool.
+Save as `main.stl`.
 
-Supported source includes functions and recursion, `Int`/`Int64`, `Float64`,
-`Bool`, `Char`, literal-backed `String`, and `Unit`. The compiler supports
-transparent type aliases, distinct scalars and strings, typed locals, inferred
-`const`, assignment, branches,
-loops, module imports, nullable references, integer arrays and typed Map and
-Set subsets, lazy integer tasks, and `println`. Native builds also support
-concrete generic free functions, synchronous free-function values, eligible
-managed classes, and algebraic values with supported payload layouts. See the [language guide](docs/LANGUAGE_GUIDE.zh-CN.md)
-for usage or [TASKS.md](TASKS.md) for the remaining milestones.
-See [CMake notes](cmake/README.md) for dependency setup and release checks, and
-[compatibility policy](docs/COMPATIBILITY.md) for language and package versions.
-Run `staliumc --version` to see the active compatibility line.
+```stalium
+fn sum(values: Int[]) -> Int {
+    total: Int = 0
+    for (value in values) {
+        total += value
+    }
+    return total
+}
 
-## Decision status
+fn main() {
+    const values = [10, 20, 12]
+    println(sum(values))
+}
+```
 
-- `CONFIRMED`: explicitly selected or accepted by the user.
-- `BASELINE`: previously recorded design direction to preserve.
-- `PROPOSED`: recommended engineering choice, not a frozen language guarantee.
-- `OPEN`: resolve before the affected feature ships.
+On macOS or Linux, check the file and run it. The program prints `42`.
 
-Do not silently invent semantics. See `docs/OPEN_ISSUES.md`.
+```sh
+build/release/compiler/staliumc check main.stl
+build/release/compiler/staliumc run main.stl
+```
+
+### Implemented
+
+| Area | Available today |
+| --- | --- |
+| Types and control flow | Primitive types, local inference, `const`, `use` and `use distinct`, nullable references, overloads, default arguments, conditionals, loops, and exhaustive matching |
+| Generics and objects | Generic functions, methods, eligible native generic classes, and payload enums. Classes support construction, field reads and writes, and concrete method calls. The front end checks interface bounds, variance, and associated types |
+| Collections and results | Native reads for `Array<Int>`, `Map<String, Int>`, and `Set<String>`, plus `Option<T>`, `Result<T, E>`, and `?` propagation for payloads with supported layouts |
+| Modules | Multi-file compilation, grouped imports, import aliases, and `public` visibility |
+| Runtime | Nonmoving generational GC with precise roots and write barriers. Lazy `Task<T>` values suspend within expressions, resume on a single-threaded executor, and cache their results |
+| Cleanup and interop | `defer` on normal scope exit, `return`, `break`, and `continue`. Direct calls to linked C ABI functions with supported scalar signatures inside `unsafe` blocks |
+| Developer tools | `tokens`, `parse`, `check`, HIR/MIR/LLVM IR dumps, `build`, `run`, `test`, and native source line metadata |
+
+### Planned
+
+| Area | Work remaining |
+| --- | --- |
+| Types and expressions | Native layouts for general collections, native indexed Array and Map writes, inherited class layouts and dynamic dispatch, interface dispatch, native closures, and nested and guarded patterns |
+| Runtime and systems | Moving and concurrent GC, task groups, cancellation, worker scheduling, threads, and asynchronous I/O |
+| Errors and interop | Exception unwinding, `Result` propagation across active `defer` actions, raw pointers, and broader C ABI types |
+| Library and tools | Standard-library modules for files, time, and networking, plus a formatter, LSP, full debugger integration, package management, and incremental builds |
+| Platforms | Native Windows linking and execution, and validation on more targets |
+
+[English manual](docs/LANGUAGE_GUIDE.md) · [Roadmap](ROADMAP.md) · [Open issues](docs/OPEN_ISSUES.md)
+
+### Project links
+
+- [Language specification](docs/LANGUAGE_SPEC.md) · [Syntax](docs/SYNTAX.md)
+- [Compiler architecture](docs/COMPILER_ARCHITECTURE.md) · [Task checklist](TASKS.md)
+- [Acceptance criteria](docs/ACCEPTANCE_CRITERIA.md) · [CI](https://github.com/stalyx-meow/Stalium/actions)
+
+Designed by Stalyx. Distributed under the [MIT License](https://github.com/stalyx-meow/Stalium/blob/main/LICENSE).

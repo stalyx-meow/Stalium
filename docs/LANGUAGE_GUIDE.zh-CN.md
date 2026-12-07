@@ -1,19 +1,40 @@
 # Stalium 语言手册
 
-本手册面向第一次使用 Stalium 的开发者。这里的“可运行”指仓库当前编译器支持的原生语言子集。完整语言的设计、语法和各阶段进度分别见 [语言规范](LANGUAGE_SPEC.md)、[语法参考](SYNTAX.md) 和 [任务清单](../TASKS.md)。
+[English](LANGUAGE_GUIDE.md) · [版本兼容政策](COMPATIBILITY.md)
 
+本手册面向 Stalium 0.1 的使用者，从第一个程序讲到模块、异步任务与原生互操作。macOS ARM64 和 Linux x86-64 支持原生构建与执行。Windows x64 支持前端检查和 IR 查看。
+
+| 从这里开始 | 语言专题 | 参考 |
+| --- | --- | --- |
+| [构建和运行](#getting-started) | [绑定、类型和函数](#values-and-types) | [命令行工具](#command-line-tools) |
+| [第一个程序](#first-program) | [表达式与控制流](#functions-and-control-flow) | [内置 API](#built-in-api) |
+| [多文件模块](#modules) | [集合与可空类型](#collections-and-nullability) | [实现范围](#implementation-status) |
+| | [类、接口与枚举](#nominal-types) | [语言规范与内部资料](#specifications) |
+| | [错误、清理与 C ABI](#errors-and-cleanup) | |
+| | [异步任务](#asynchronous-tasks) | |
+
+<a id="getting-started"></a>
 ## 构建和运行
 
-在 macOS ARM64 上准备 C++20 编译器、CMake、Ninja 和可供原生构建使用的 Clang。依赖的离线接入方法见 [CMake 配置](../cmake/README.md)。
+在仓库根目录运行以下命令。构建需要 C++20 编译器、CMake 3.25 或更新版本，以及 Ninja。原生构建使用主机 Clang 处理 LLVM IR 并链接运行时。启用 LLVM 21.1 SDK 后也可以在编译器进程内生成目标文件。Release 配置使用锁定版本的 GoogleTest。 [构建和离线依赖说明](../cmake/README.md)
 
 ```sh
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev --output-on-failure
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+cmake --install build/release --prefix "$PWD/build/install"
+export PATH="$PWD/build/install/bin:$PATH"
+staliumc --version
 ```
+
+`--version` 显示编译器版本、语言版本和源码包兼容线。本手册对应 `0.1.0` 和包兼容线 `0.1`。移动安装时，请将 `bin` 和 `lib` 目录放在一起。
+
+<a id="command-line-tools"></a>
+## 命令行工具
 
 | 命令 | 行为 |
 | --- | --- |
+| `staliumc --version` | 显示编译器版本、语言版本及包兼容线 |
 | `staliumc tokens program.stl` | 输出 token 类型、原文和半开字节区间，并保留文档注释 |
 | `staliumc parse program.stl` | 验证词法和语法，成功时无输出 |
 | `staliumc check program.stl` | 检查源码、名称和类型，成功时无输出 |
@@ -24,13 +45,31 @@ ctest --preset dev --output-on-failure
 | `staliumc test path` | 运行指定测试文件，或递归发现目录中的 `*.test.stl` 文件 |
 | `staliumc run program.stl` | 在临时目录中构建和执行，返回程序的退出状态 |
 
-开发构建中的命令路径是 `build/dev/compiler/staliumc`。默认使用 Clang
-处理 LLVM IR。可启用 LLVM 21.1 SDK 在编译器进程内生成目标文件，
-配置方法见 [CMake 配置](../cmake/README.md)。诊断中的行和列从 1 开始，列按 UTF-8 字节计数。token 的字节偏移从 0 开始。
+诊断的行号和列号从 1 开始，列按 UTF-8 字节计数。Token 的字节偏移从 0 开始。输入或命令用法错误返回 `2`，编译错误返回 `1`。
 
+<a id="first-program"></a>
 ## 第一个程序
 
-将下面的程序保存为 `tour.stl`。测试会从这份手册中提取源码，构建并运行它。
+将下面的代码保存为 `hello.stl`。
+
+```stalium
+fn main() {
+    println("Hello, Stalium!")
+}
+```
+
+```sh
+staliumc check hello.stl
+staliumc run hello.stl
+staliumc build hello.stl -o hello
+./hello
+```
+
+`check` 成功时无输出。`run` 和生成的可执行文件都会打印 `Hello, Stalium!`。
+
+### 从一个完整程序认识语言
+
+将下面的程序保存为 `tour.stl`。它演示循环、集合、可空值、结果类型和模式匹配。
 
 <!-- stalium-test: start -->
 ```stalium
@@ -85,7 +124,7 @@ fn main() {
 <!-- stalium-test: end -->
 
 ```sh
-build/dev/compiler/staliumc run tour.stl
+staliumc run tour.stl
 ```
 
 ```text
@@ -122,6 +161,7 @@ true
 
 引号内部支持 `\\`、`\"`、`\'`、`\n`、`\r`、`\t`、`\0` 和 `\u{HEX}`。`HEX` 为 1 至 6 个十六进制数字，必须表示有效的 Unicode 标量。普通字符串和字符字面量都需要在同一行闭合。
 
+<a id="values-and-types"></a>
 ## 绑定、类型和函数
 
 - `total: Int = 0` 声明一个可重新赋值的局部变量。声明需要初始化值。
@@ -155,6 +195,7 @@ true
 
 整数与浮点表达式需要匹配的操作数类型。`println` 接受数值、布尔值、字符或字符串，写入标准输出并追加一个换行。
 
+<a id="functions-and-control-flow"></a>
 ## 表达式与控制流
 
 下表从高到低列出当前可生成原生代码的表达式。
@@ -167,18 +208,18 @@ true
 | 转换 | `as` | 显式转换 distinct 值及其底层类型 |
 | 乘除 | `*`、`/`、`%` | 数字操作数类型需一致 |
 | 加减 | `+`、`-` | 数字操作数类型需一致 |
-| 移位 | `<<`、`>>` | 两侧均为 `Int`。右移保留符号，移位量超出 0 至 63 会触发陷阱 |
+| 移位 | `<<`、`>>` | 两侧为相同的整数类型。有符号右移保留符号，移位量超出类型位宽范围时触发陷阱 |
 | 顺序比较 | `<`、`<=`、`>`、`>=` | 数字、字符。比较不可链式使用 |
 | 等值比较 | `==`、`!=` | 数字、字符、布尔值、字符串 |
-| 按位与 | `&` | 两侧均为 `Int` |
-| 按位异或 | `^` | 两侧均为 `Int` |
-| 按位或 | `\|` | 两侧均为 `Int` |
+| 按位与 | `&` | 两侧为相同的整数类型 |
+| 按位异或 | `^` | 两侧为相同的整数类型 |
+| 按位或 | `\|` | 两侧为相同的整数类型 |
 | 逻辑与 | `&&` | 左侧为假时跳过右侧 |
 | 逻辑或 | `\|\|` | 左侧为真时跳过右侧 |
 | 空值回退 | `??` | 左侧为空时才求值右侧，结果类型为左侧的非空类型 |
 | 整数区间 | `..`、`..=` | 原生编译器支持将其直接用作 `for` 的遍历对象 |
 
-字符串等值比较按长度和 UTF-8 字节判断。整数加减乘、取负和乘方按 64 位取模，`0 ** 0` 为 `1`。一元取负比乘方优先，所以 `-2 ** 2` 为 `4`。整数除法向零截断。整数除数为零会触发运行时陷阱。浮点运算按 IEEE 754 处理无穷大、NaN 和带符号的零。NaN 参与的顺序比较和 `==` 为假，`!=` 为真。
+字符串等值比较按长度和 UTF-8 字节判断。整数加减乘和取负按类型位宽回绕。`Int` 的乘方也按 64 位回绕，`0 ** 0` 为 `1`。一元取负比乘方优先，所以 `-2 ** 2` 为 `4`。整数除法向零截断。整数除数为零会触发运行时陷阱。浮点运算按 IEEE 754 处理无穷大、NaN 和带符号的零。NaN 参与的顺序比较和 `==` 为假，`!=` 为真。
 
 `if`、`else if` 和 `while` 的条件必须是 `Bool`，并用括号包围。
 `for` 头部也必须用括号包围。循环体必须用花括号包围。`loop` 无条件重复，`break` 退出最内层循环，`continue` 开始最内层循环的下一次迭代。
@@ -195,6 +236,7 @@ Result 传播的问号紧贴表达式，例如 `operation()?`。复合赋值包�
 例如 `value is Array<Int>?`。可对转换结果加括号后使用传播运算符，例如
 `(value as T)?`。
 
+<a id="collections-and-nullability"></a>
 ## 复合类型、声明与集合
 
 `T[]` 在语法树中等价于 `Array<T>`。例如 `Int[][]` 表示
@@ -248,13 +290,14 @@ Result 传播的问号紧贴表达式，例如 `operation()?`。复合赋值包�
 
 `fn identity<T>(value: T) -> T { return value }` 会从调用参数推断 `T`。
 编译器为每一组实际使用的类型实参生成一个具体函数，在递归和重复调用时复用它。
-同步自由函数的实例化适用于当前后端支持的类型布局。
+泛型函数和方法可以使用后端支持的类型布局进行实例化。
 `T: Display + Clone` 要求类型满足所有列出的接口。泛型类、接口和枚举的类型
 由声明及类型实参共同确定，透明别名共享目标类型的身份。
 `out T` 表示协变，`in T` 表示逆变，省略标记表示不变。
 接口可以用 `use Item` 声明关联类型，实现类用 `use Item = String` 提供具体类型。
 检查器校验继承、关联类型约束、成员可见性以及方法签名。
 
+<a id="errors-and-cleanup"></a>
 ### 异常、清理与指针语法
 
 `try { ... } catch (problem: Error) { ... }` 使用带括号的捕获参数。
@@ -273,9 +316,10 @@ Result 传播的问号紧贴表达式，例如 `operation()?`。复合赋值包�
 优先于相应的可空转换。两个候选互有优劣或同样匹配时会报歧义。
 返回类型不参与重载区分。跨模块调用只考虑公开的重载。
 
+<a id="nominal-types"></a>
 ### Class、Interface 与载荷枚举声明
 
-`staliumc check` 可以检查非泛型 Class 和 Interface 的声明及继承契约。
+`staliumc check` 可以检查 Class 和 Interface 的声明及继承契约。
 一个 Class 可以继承一个 Class 并实现多个 Interface。Interface 可以继承多个
 Interface。重复基类型、继承循环、签名不兼容和未实现的必需方法会报错。若多个
 Interface 提供同一个方法，从同一祖先继承的实现只计一次，更具体的实现优先，
@@ -316,8 +360,7 @@ fn main() {
 
 ### 仅验证语法的示例
 
-以下代码可交给 `staliumc parse`。示例中的泛型类、nominal 声明、
-distinct 类型和嵌套数组仍需要相应的类型与运行时实现。
+以下示例用于展示声明语法，可交给 `staliumc parse`。其中的导入模块需要另行提供，嵌套数组和接口分派需要后端支持。
 
 <!-- stalium-parse-test: start -->
 ```stalium
@@ -360,6 +403,7 @@ fn collections() {
 `{key: value}` 只有在表达式位置才表示 Map。语句开头的花括号引入块，
 如果要在该位置写 Map 字面量，可以加括号。控制流头部的括号将表达式与后续语句块区分开。
 
+<a id="modules"></a>
 ## 多文件模块
 
 从入口源码所在目录查找导入。入口文件如果声明了与文件路径匹配的
@@ -373,6 +417,26 @@ fn collections() {
 声明标记为 `public`。只有入口文件中的 `main` 作为程序入口。
 所有导入文件会一起检查，诊断指向各自的源文件。
 
+将下面的代码保存为 `lib/math.stl`。
+
+```stalium
+module lib.math
+public fn twice(value: Int) -> Int { return value * 2 }
+```
+
+在项目根目录创建 `main.stl`。
+
+```stalium
+import lib.math.{twice as double}
+
+fn main() {
+    println(double(21))
+}
+```
+
+运行 `staliumc run main.stl` 会打印 `42`。
+
+<a id="asynchronous-tasks"></a>
 ## 惰性任务
 
 `async fn` 调用返回惰性的 `Task<T>`，其中 `T` 是函数返回类型。参数在创建时按值
@@ -393,11 +457,30 @@ async fn main() -> Int {
 }
 ```
 
-## 完整语言的规范入口
+<a id="built-in-api"></a>
+## 内置 API
+
+| 操作 | 结果与失败行为 |
+| --- | --- |
+| `println(value)` | 向标准输出写入数值、布尔值、字符或字符串，并追加换行 |
+| `items.length`、`map.length`、`set.length` | 用 `Int` 返回元素或条目数 |
+| `items[index]` | 用从零开始的 `Int` 索引取值，越界时触发陷阱 |
+| `map[key]` | 取键对应的值，键缺失时触发陷阱 |
+| `map.contains(key)`、`set.contains(element)` | 返回 `Bool`，表示是否存在对应键或元素 |
+| `Some(value)`、`None` | 构造 `Option<T>` |
+| `Ok(value)`、`Err(error)` | 构造 `Result<T, E>` |
+| `option.isSome`、`result.isOk` | 返回 `Bool`，表示当前变体 |
+| `option.value`、`result.value`、`result.error` | 读取活动载荷，变体不匹配时触发陷阱 |
+
+<a id="implementation-status"></a>
+## 实现范围
 
 通用集合、继承与接口分派、捕获闭包、嵌套模式、移动和并发 GC、结构化并发、
 线程、完整标准库和开发工具链仍在开发。编译器会在生成代码前报告
 不支持的源码位置。
+
+<a id="specifications"></a>
+## 语言规范与内部资料
 
 - [语言设计基线和示例](LANGUAGE_SPEC.md)
 - [完整语法参考](SYNTAX.md)
