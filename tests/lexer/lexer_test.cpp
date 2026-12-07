@@ -58,7 +58,8 @@ TEST(LexerTest, PreservesEscapedQuotesAndSkipsNestedComments) {
     EXPECT_EQ(result.tokens[0].lexeme, "'é'");
     EXPECT_EQ(std::get<char32_t>(result.tokens[0].quoted), U'é');
     EXPECT_EQ(result.tokens[1].kind, TokenKind::StringLiteral);
-    EXPECT_EQ(result.tokens[1].lexeme, R"stl("a\"b")stl");
+    const std::string_view quoted = R"stl("a\"b")stl";
+    EXPECT_EQ(result.tokens[1].lexeme, quoted);
     EXPECT_EQ(std::get<std::string>(result.tokens[1].quoted), "a\"b");
     EXPECT_EQ(result.tokens[2].kind, TokenKind::EndOfFile);
 }

@@ -165,6 +165,10 @@ int native_compile([[maybe_unused]] const mir::Module &module, [[maybe_unused]] 
     linkEnvironment.push_back(nullptr);
     const auto status = launch(std::move(link), linkEnvironment.data());
 #else
+#ifdef __linux__
+    // LLVM stack maps use absolute code addresses. Avoid text relocations in ELF PIEs.
+    link.emplace_back("-no-pie");
+#endif
     const auto status = launch(std::move(link));
 #endif
     if (status != 0) {
