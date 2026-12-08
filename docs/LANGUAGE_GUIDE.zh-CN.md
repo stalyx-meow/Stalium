@@ -2,7 +2,7 @@
 
 [English](LANGUAGE_GUIDE.md) · [版本兼容政策](COMPATIBILITY.md)
 
-本手册面向 Stalium 0.1 的使用者，从第一个程序讲到模块、异步任务与原生互操作。macOS ARM64 和 Linux x86-64 支持原生构建与执行。Windows x64 支持前端检查和 IR 查看。
+本手册面向 Stalium 0.1 的使用者，从第一个程序讲到模块、异步任务与原生互操作。macOS ARM64、Linux x86-64 和 Windows x64 支持原生构建与执行。在 Windows 上，`staliumc.exe build main.stl` 会生成 `main.exe`。 [Windows 构建环境](../cmake/README.md#windows-x64)
 
 | 从这里开始 | 语言专题 | 参考 |
 | --- | --- | --- |
@@ -15,6 +15,8 @@
 
 <a id="getting-started"></a>
 ## 构建和运行
+
+0.1.0 预览版提供 macOS ARM64、Linux x86-64 和 Windows x64 的预编译包。要从源码构建，请使用预览版标签对应的源码。 [下载和校验文件](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [预览版源码](https://github.com/stalyx-meow/Stalium/tree/v0.1.0-preview.1)
 
 在仓库根目录运行以下命令。构建需要 C++20 编译器、CMake 3.25 或更新版本，以及 Ninja。原生构建使用主机 Clang 处理 LLVM IR 并链接运行时。启用 LLVM 21.1 SDK 后也可以在编译器进程内生成目标文件。Release 配置使用锁定版本的 GoogleTest。 [构建和离线依赖说明](../cmake/README.md)
 
@@ -41,7 +43,7 @@ staliumc --version
 | `staliumc hir program.stl` | 输出类型检查后的 HIR，保留泛型模板 |
 | `staliumc mir program.stl` | 输出通过验证的具体 MIR，包括基本块、分支和返回 |
 | `staliumc llvm program.stl` | 输出 LLVM IR 及 DWARF 行号所需的源码位置 |
-| `staliumc build program.stl -o program` | 生成原生可执行文件。省略 `-o` 时使用去掉扩展名的源码路径，无扩展名时追加 `.out` |
+| `staliumc build program.stl -o program` | 生成原生可执行文件。省略 `-o` 时，Windows 使用 `.exe` 扩展名。macOS 和 Linux 移除源码扩展名，无扩展名时追加 `.out` |
 | `staliumc test path` | 运行指定测试文件，或递归发现目录中的 `*.test.stl` 文件 |
 | `staliumc run program.stl` | 在临时目录中构建和执行，返回程序的退出状态 |
 

@@ -1,6 +1,56 @@
 # Stalium Progress
 
-Last updated: 2026-12-07.
+Last updated: 2026-12-08.
+
+## Cross-platform binary downloads
+
+ST-095 installs the portable compiler and its runtime into a distribution
+directory, adds an example and a usage note, and produces a ZIP with a
+SHA-256 file. The portable driver resolves external tools through `PATH`
+so downloads can use the receiving system's Clang and linker.
+
+`cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON -DSTALIUM_PORTABLE_TOOLCHAIN=ON`,
+`cmake --build --preset release --parallel 4`, and
+`ctest --preset release --output-on-failure --no-tests=error -j4` passed on
+all three CI platforms. On each runner, `cmake -P cmake/PackageRelease.cmake`
+with the build, output and platform arguments extracted the package, built the
+bundled example and checked its output. The three downloaded CI ZIPs passed
+`unzip -tq` and SHA-256 verification. The original Windows checksum
+used CRLF. Its release checksum uses LF with the same digest, and the
+packaging script now emits LF on every platform.
+
+All six published assets were retrieved through the public GitHub API and
+matched the release SHA-256 digests. The Windows packaging rerun passed
+with LF checksums. [Windows packaging rerun](https://github.com/stalyx-meow/Stalium/actions/runs/47997693692)
+
+The package job's commit is `e6738b2`. The macOS binary declares macOS 26
+as its deployment target. The Linux binary was built on Ubuntu 24.04. The
+downloaded Windows compiler was identified as PE32+ x86-64.
+[Preview release](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [Three-platform CI](https://github.com/stalyx-meow/Stalium/actions/runs/47996631371)
+
+## Windows x64 native toolchain
+
+ST-094 adds Windows native linking and execution to the external Clang
+backend. The driver emits `x86_64-pc-windows-msvc` COFF, links a PE executable
+with the matching Stalium runtime, and publishes `main.exe` by default for
+`main.stl`. The Windows release job runs the native conformance suite and
+launches the executable directly. The direct execution test prints `42`,
+exits with status `7`, checks output paths with spaces, and confirms a
+failed build preserves the previous output.
+
+The first Windows run passed the direct executable test but exposed a
+fixture named `nul.stl`, which Windows resolves as a device. The fixture
+now uses a regular filename and checks the exact bytes of the embedded NUL,
+UTF-8 payload and platform-specific line endings.
+
+| Check | Observed result |
+| --- | --- |
+| Windows Server 2022 x64, `cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON -DCMAKE_CXX_FLAGS=/utf-8`, `cmake --build --preset release --parallel 4`, `ctest --preset release --output-on-failure --no-tests=error -j4` | MSVC 19.44.35230 and Clang 19.1.5. All 55 tests passed, including `StaliumWindowsExecutable`. [Windows CI job](https://github.com/stalyx-meow/Stalium/actions/runs/47993932997/job/147232563717) |
+| macOS ARM64, `cmake --preset dev`, `cmake --build --preset dev --parallel 6`, `ctest --preset dev --output-on-failure -j6` | Apple Clang 21.0.0, CMake 3.31.10, Ninja 1.11.1, GoogleTest 1.17.0. All 54 tests passed. |
+| `cmake --build build/llvm-dev --parallel 4`, `ctest --test-dir build/llvm-dev --output-on-failure -j4` | LLVM SDK 21.1.8 build and all 54 tests passed. |
+| Clean Release build with `-DSTALIUM_NATIVE_CLANG=OFF`, `ctest --test-dir build/windows-change-front-only --output-on-failure -j4` | Front-end-only build and all 50 tests passed. |
+| `clang --target=x86_64-pc-windows-msvc -x ir -c program.ll -o program.obj`, `llvm-readobj --file-headers --sections program.obj` | LLVM 21.1.8 emitted AMD64 COFF with `.llvm_stackmaps` for the native conformance program. |
+| `cmake --build --preset dev --target format-check`, `cmake --build --preset dev --target lint` | Format passed. Static analysis exited 0 with 1,898 advisory warnings. |
 
 ## Release gate verification
 

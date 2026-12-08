@@ -99,14 +99,15 @@ roots. Worker scheduling, cancellation, and task groups remain tracked as
 structured concurrency work.
 
 The developer tools include HIR, MIR and LLVM IR dumps and a native test
-runner that discovers `*.test.stl` files. The CI matrix has been configured for
-macOS, Linux, and the Windows front end. Hosted verification passed.
+runner that discovers `*.test.stl` files.
 
 ## Release gates
 - [x] ST-090 Language conformance suite.
 - [x] ST-091 Cross-platform CI.
 - [x] ST-092 Reproducible clean build.
 - [x] ST-093 Versioned language/package compatibility policy.
+- [x] ST-094 Windows x64 native executable generation and execution.
+- [x] ST-095 Publish tested binary archives for macOS ARM64, Linux x64, and Windows x64.
 
 ST-090 runs the source and native conformance profiles alongside the compiler,
 runtime and integration regression suites. ST-092 verifies two independent
@@ -115,5 +116,13 @@ IR and native executable.
 ST-093 specifies language and source package compatibility in
 [COMPATIBILITY.md](docs/COMPATIBILITY.md) and reports it through the compiler CLI.
 
-ST-091 has a release workflow for macOS ARM64 and Linux x64 native builds and
-Windows x64 front-end coverage. [GitHub Actions run 47786042969, attempt 2](https://github.com/stalyx-meow/Stalium/actions/runs/47786042969/attempts/2) passed all three jobs on `c757ff0`.
+ST-091 first verified native CI on macOS ARM64 and Linux x64 and front-end CI
+on Windows x64. ST-094 extended Windows CI to native compilation and execution. [GitHub Actions run 47786042969, attempt 2](https://github.com/stalyx-meow/Stalium/actions/runs/47786042969/attempts/2) passed all three jobs on `c757ff0`.
+
+ST-094 enables native Windows x64 linking, execution, and conformance.
+The Windows acceptance test builds from `.stl` and runs the resulting
+`.exe` directly. [Windows CI job](https://github.com/stalyx-meow/Stalium/actions/runs/47994600907/job/147234804408)
+
+ST-095 packages the compiler, runtime and a sample program, tests each ZIP
+after extraction, and provides public downloads for all three platforms.
+[Preview release](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [Packaging CI](https://github.com/stalyx-meow/Stalium/actions/runs/47996631371)

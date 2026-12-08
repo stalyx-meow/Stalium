@@ -2,7 +2,7 @@
 
 [简体中文](LANGUAGE_GUIDE.zh-CN.md) · [Compatibility policy](COMPATIBILITY.md)
 
-This manual covers the Stalium 0.1 compiler, from a first program to modules and native interoperability. Native `build` and `run` are supported on macOS ARM64 and Linux x86-64. The Windows x64 configuration supports front-end commands and IR inspection.
+This manual covers the Stalium 0.1 compiler, from a first program to modules and native interoperability. Native `build` and `run` are supported on macOS ARM64, Linux x86-64, and Windows x64. On Windows, `staliumc.exe build main.stl` writes `main.exe`. [Windows setup](../cmake/README.md#windows-x64)
 
 | Start here | Language manual | Reference |
 | --- | --- | --- |
@@ -15,6 +15,10 @@ This manual covers the Stalium 0.1 compiler, from a first program to modules and
 
 <a id="getting-started"></a>
 ## Getting started
+
+The 0.1.0 preview includes prebuilt packages for macOS ARM64, Linux x86-64,
+and Windows x64. Use the preview tag for the source-build instructions below.
+[Downloads and checksums](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [Preview source](https://github.com/stalyx-meow/Stalium/tree/v0.1.0-preview.1)
 
 Build from the repository root with a C++20 compiler, CMake 3.25 or later, and Ninja. Native builds use host Clang to compile LLVM IR and link the runtime. Enable the LLVM 21.1 SDK only if you want in-process object emission. CMake fetches the pinned GoogleTest source for the Release preset. [Build and offline dependency instructions](../cmake/README.md)
 

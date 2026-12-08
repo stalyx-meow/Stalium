@@ -1,7 +1,12 @@
 # Build and developer tools
 
+The 0.1.0 preview has prebuilt archives for macOS ARM64, Linux x64, and
+Windows x64. Use the release tag to build the exact source used for the
+archives. [Downloads and checksums](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [Preview source](https://github.com/stalyx-meow/Stalium/tree/v0.1.0-preview.1)
+
 Use a C++20 compiler, CMake 3.25 or later, and Ninja. The dev preset builds
-and tests with LLVM disabled. The driver discovers host clang on POSIX systems for native build and run. Set
+and tests with the optional LLVM SDK disabled. CMake discovers host Clang
+for native build and run. Set
 `STALIUM_NATIVE_CLANG` to select another compatible driver.
 The external clang backend is the default. To use the in-process LLVM SDK
 for object emission, configure against LLVM 21.1:
@@ -19,6 +24,27 @@ prefixes of LLVM's CMake dependencies to `CMAKE_PREFIX_PATH` if needed.
 The macOS ARM64 validation used the [Homebrew LLVM 21 bottle](https://formulae.brew.sh/formula/llvm%4021).
 [LLVM 21.1.8 release assets](https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8)
 provide upstream distributions.
+
+## Windows x64
+
+Install the Visual Studio 2022 C++ build tools, Windows SDK, and LLVM Clang.
+Open **x64 Native Tools Command Prompt for VS 2022** so the MSVC linker can
+find the x64 runtime and Windows SDK libraries. Use that environment for
+configuration and for `staliumc.exe build`, `run`, and `test`.
+
+```bat
+cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON
+cmake --build --preset release
+ctest --preset release --output-on-failure
+build\release\compiler\staliumc.exe build main.stl -o "my program.exe"
+"my program.exe"
+```
+
+The driver emits x64 COFF through Clang and links a PE executable against
+the matching Stalium runtime library. The linked program can be run directly.
+Release builds use the MSVC and Universal C Runtime supplied through the
+x64 Visual C++ Redistributable and Windows. The in-process LLVM SDK
+configuration currently requires a POSIX host.
 
 With tests enabled, CMake looks for a GoogleTest 1.17-compatible CMake package.
 If one is unavailable, it downloads GoogleTest 1.17.0 and verifies the archive's
@@ -59,7 +85,21 @@ compiler under `bin` and its matching runtime archive under `lib`. Keep both
 directories together when moving the installation on the same host. The
 native driver still invokes the host Clang selected at configure time.
 
-The release CI workflow runs native build, execution and conformance on
-macOS ARM64 and Linux x64. Its Windows x64 job checks the front end, IR and
-runtime unit tests. The macOS job also compares clean builds and verifies
+To reproduce a portable CI package, configure the Release preset with
+`-DSTALIUM_REQUIRE_NATIVE=ON -DSTALIUM_PORTABLE_TOOLCHAIN=ON`. After building,
+run the packaging script with the platform name from the CI matrix
+(`macos-arm64`, `linux-x64`, or `windows-x64`).
+
+```sh
+cmake -DBUILD_DIR=build/release -DPACKAGE_DIR=build/dist -DPLATFORM=linux-x64 -P cmake/PackageRelease.cmake
+```
+
+The packaged compiler finds its matching runtime relative to its executable
+and resolves external build tools through the receiving system's `PATH`.
+The packaging script extracts the ZIP, compiles and runs the bundled example,
+and writes an SHA-256 checksum.
+
+The preview release CI workflow runs native build, execution and conformance on
+macOS ARM64, Linux x64, and Windows x64. The Windows job also runs the
+generated `.exe` directly. The macOS job compares clean builds and verifies
 formatting, and the Linux job runs clang-tidy.
