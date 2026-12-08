@@ -161,7 +161,32 @@ void append_argument(std::wstring &line, std::wstring_view argument) {
     line += L'"';
 }
 
+std::filesystem::path executable_path(const std::filesystem::path &command) {
+    if (command.has_parent_path()) {
+        return command;
+    }
+    const auto size = ::GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (size != 0) {
+        std::wstring searchPath(size, L'\0');
+        const auto length = ::GetEnvironmentVariableW(L"PATH", searchPath.data(), size);
+        if (length != 0 && length < size) {
+            std::wstring result(32768, L'\0');
+            const auto found =
+                ::SearchPathW(searchPath.c_str(), command.c_str(), nullptr,
+                              static_cast<DWORD>(result.size()), result.data(), nullptr);
+            if (found != 0 && found < result.size()) {
+                result.resize(found);
+                return std::filesystem::path(result);
+            }
+        }
+    }
+    throw std::runtime_error(
+        "cannot find " + command.string() +
+        " on PATH; use an MSVC x64 developer prompt with LLVM Clang installed");
+}
+
 int launch(const std::vector<std::filesystem::path> &arguments) {
+    const auto executable = executable_path(arguments.front());
     std::wstring line;
     for (const auto &argument : arguments) {
         append_argument(line, argument.native());
@@ -173,8 +198,8 @@ int launch(const std::vector<std::filesystem::path> &arguments) {
     startup.hStdOutput = ::GetStdHandle(STD_OUTPUT_HANDLE);
     startup.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION child{};
-    if (!::CreateProcessW(arguments.front().c_str(), line.data(), nullptr, nullptr, TRUE, 0,
-                          nullptr, nullptr, &startup, &child)) {
+    if (!::CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                          nullptr, &startup, &child)) {
         const auto error = ::GetLastError();
         throw std::system_error(static_cast<int>(error), std::system_category(),
                                 "cannot launch " + arguments.front().string());
@@ -200,7 +225,7 @@ int launch(std::vector<std::string> arguments, char **environment = environ) {
 
     pid_t child{};
     const auto error =
-        ::posix_spawn(&child, argv.front(), nullptr, nullptr, argv.data(), environment);
+        ::posix_spawnp(&child, argv.front(), nullptr, nullptr, argv.data(), environment);
     if (error != 0) {
         throw std::system_error(error, std::generic_category(),
                                 "cannot launch " + arguments.front());

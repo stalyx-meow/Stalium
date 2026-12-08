@@ -16,13 +16,13 @@ jobs:
         include:
           - platform: macOS ARM64
             os: macos-26
-            native: "ON"
+            package: macos-arm64
           - platform: Linux x64
             os: ubuntu-24.04
-            native: "ON"
+            package: linux-x64
           - platform: Windows x64
             os: windows-2022
-            native: "ON"
+            package: windows-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +37,20 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang clang-tidy ninja-build
       - name: Configure release build
-        run: cmake --preset release -DSTALIUM_REQUIRE_NATIVE=${{ matrix.native }}
+        run: cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON -DSTALIUM_PORTABLE_TOOLCHAIN=ON
       - name: Build
         run: cmake --build --preset release --parallel 4
       - name: Test
         run: ctest --preset release --output-on-failure --no-tests=error -j4
+      - name: Package and test the extracted distribution
+        run: cmake -DBUILD_DIR=build/release -DPACKAGE_DIR=build/dist -DPLATFORM=${{ matrix.package }} -P cmake/PackageRelease.cmake
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stalium-${{ matrix.package }}
+          path: |
+            build/dist/stalium-${{ matrix.package }}.zip
+            build/dist/stalium-${{ matrix.package }}.zip.sha256
+          if-no-files-found: error
       - name: Format check
         if: runner.os == 'macOS'
         run: cmake --build --preset release --target format-check

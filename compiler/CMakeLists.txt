@@ -44,12 +44,22 @@ target_compile_definitions(staliumc PRIVATE
 )
 if(STALIUM_NATIVE_AVAILABLE)
   add_dependencies(staliumc stalium_runtime)
+  set(clang_command "${STALIUM_NATIVE_CLANG}")
+  set(linker_command "${CMAKE_LINKER}")
+  if(STALIUM_PORTABLE_TOOLCHAIN)
+    if(WIN32)
+      set(clang_command clang.exe)
+      set(linker_command link.exe)
+    else()
+      set(clang_command clang)
+    endif()
+  endif()
   target_compile_definitions(staliumc PRIVATE
-    STALIUM_NATIVE_CLANG="${STALIUM_NATIVE_CLANG}"
+    STALIUM_NATIVE_CLANG="${clang_command}"
     STALIUM_NATIVE_RUNTIME="$<TARGET_FILE_NAME:stalium_runtime>"
   )
   if(WIN32)
-    target_compile_definitions(staliumc PRIVATE STALIUM_NATIVE_LINKER=L"${CMAKE_LINKER}")
+    target_compile_definitions(staliumc PRIVATE STALIUM_NATIVE_LINKER=L"${linker_command}")
   endif()
 endif()
 target_link_libraries(staliumc PRIVATE stalium_parser stalium_semantic stalium_codegen)

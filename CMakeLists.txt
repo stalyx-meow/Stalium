@@ -4,6 +4,7 @@ project(Stalium VERSION 0.1.0 LANGUAGES CXX)
 option(STALIUM_BUILD_TESTS "Build Stalium tests" ON)
 option(STALIUM_PIN_TEST_DEPENDENCIES "Use the pinned GoogleTest release" OFF)
 option(STALIUM_REQUIRE_NATIVE "Require native build and run support" OFF)
+option(STALIUM_PORTABLE_TOOLCHAIN "Find external native build tools on PATH at runtime" OFF)
 option(STALIUM_ENABLE_LLVM "Use LLVM 21.1 SDK for native object emission" OFF)
 option(STALIUM_ENABLE_CLANG_TIDY "Enable clang-tidy when available" OFF)
 
