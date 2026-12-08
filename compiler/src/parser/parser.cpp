@@ -739,6 +739,12 @@ class Parser {
     MatchArm match_arm(unsigned depth) {
         const auto start = current().span.start;
         const auto pattern = match_pattern(0);
+        std::optional<ExprId> guard;
+        if (match("if")) {
+            require("(");
+            guard = expression();
+            require(")");
+        }
         require("=>");
         std::vector<Stmt> body;
         if (at("{")) {
@@ -754,7 +760,10 @@ class Parser {
                 fail("expected a line break, ',', ';', or '}' after match arm");
             }
         }
-        return {.pattern = pattern, .span = {start, *lastEnd_}, .body = std::move(body)};
+        return {.pattern = pattern,
+                .span = {start, *lastEnd_},
+                .guard = guard,
+                .body = std::move(body)};
     }
 
     ExprId match_pattern(unsigned depth) {
@@ -767,6 +776,18 @@ class Parser {
             const auto end = require(")").span.end;
             result_.module.expressions[inner].span = {start, end};
             return inner;
+        }
+        if (at("-") || at("+")) {
+            auto sign = take();
+            if (current().kind != TokenKind::IntegerLiteral &&
+                current().kind != TokenKind::FloatLiteral) {
+                fail("expected a numeric literal after the pattern sign");
+            }
+            const auto literal = atom(depth);
+            return add({ExprKind::Unary,
+                        {start, result_.module.expressions[literal].span.end},
+                        std::move(sign),
+                        {literal}});
         }
         if (current().kind != TokenKind::Identifier) {
             if (at("true") || at("false") || at("None") || at("null") ||
@@ -781,7 +802,7 @@ class Parser {
         auto identifier = name();
         auto value = add({ExprKind::Name, identifier.span, std::move(identifier), {}});
         while (!after_line_break() && match(".")) {
-            auto member = name();
+            auto member = at("None") ? take() : name();
             const auto end = member.span.end;
             value = add({ExprKind::Member, {start, end}, std::move(member), {value}});
         }

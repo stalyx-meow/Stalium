@@ -86,6 +86,7 @@ async fn fetchData() -> Data {
 - Default parameters are supported.
 - Compile-time overload resolution is supported.
 - Lambda syntax: `(x: Int) => x + 1`.
+- Expression lambdas capture referenced locals by value at creation. A captured object or collection keeps its reference identity.
 - `async fn` produces a task value; task execution/laziness follows DEC-017 baseline.
 - `?` is used for Result error propagation, subject to a distinct parser/semantic rule from nullable type suffixes.
 
@@ -104,6 +105,10 @@ nullable type, and an already nullable member keeps its type. A value
 member yields `Option<T>`, as in `Array<Int>?.length` yielding `Option<Int>`.
 An absent receiver yields `null` or `None` according to that result type.
 
+Finite matches accept nested constructor patterns and optional `if (guard)`
+clauses after the pattern. A guard can use the arm's bindings. A false guard
+continues to the next arm. Unguarded arms determine exhaustiveness.
+
 ## 7. Class
 
 - Class is the reference-oriented object declaration model.
@@ -113,6 +118,8 @@ An absent receiver yields `null` or `None` according to that result type.
 - Class can implement multiple Interfaces.
 - Constructor syntax uses `init`.
 - Instance methods use `fn`; static members use `static`.
+- Public and protected instance calls dispatch dynamically. `super.method()` selects the base implementation directly.
+- A derived constructor may start with `super(arguments)`. During base initialization, calls on `this` dispatch within the base being initialized.
 - Assignment copies an object reference, not the object body.
 - Exact equality, copying, constructor failure, and lifecycle rules are governed by the accepted DEC-015 decisions and implementation tests.
 

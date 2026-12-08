@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -115,30 +116,87 @@ int compile_file(std::string_view command, std::string_view path,
 
     const auto &functions = checked.module.functions;
     const auto &typeTable = checked.module.types;
+    std::set<stalium::hir::Type> activeTypes;
     const auto unsupported_type = [&](const auto &self,
                                       stalium::hir::Type type) -> std::string_view {
         const auto storage = stalium::hir::storage_type(type, checked.module.nominalTypes);
-        if (stalium::hir::is_native_algebraic(storage, typeTable, checked.module.nominalTypes) ||
-            stalium::hir::is_managed_reference(storage, typeTable, checked.module.nominalTypes)) {
+        using stalium::hir::StructuralKind;
+        if (!activeTypes.insert(storage).second) {
             return {};
         }
-        if (const auto *structural = typeTable.find(storage)) {
-            const auto &shape = structural->shape;
-            if (shape.kind == stalium::hir::StructuralKind::Task &&
-                self(self, shape.arguments.front()).empty()) {
+        const auto inspect = [&]() -> std::string_view {
+            const auto argument = [&](StructuralKind kind, stalium::hir::Id index = 0) {
+                return stalium::hir::collection_argument(storage, typeTable, kind, index);
+            };
+            if (const auto item = argument(StructuralKind::Array)) {
+                return *item == stalium::hir::Type::Never ? "Never" : self(self, *item);
+            }
+            auto key = argument(StructuralKind::Map);
+            if (!key) {
+                key = argument(StructuralKind::Set);
+            }
+            if (key) {
+                if (!stalium::hir::is_native_collection_key(*key, typeTable,
+                                                            checked.module.nominalTypes)) {
+                    return typeTable.find(storage)->name;
+                }
+                const auto value = argument(StructuralKind::Map, 1);
+                if (value && *value == stalium::hir::Type::Never) {
+                    return "Never";
+                }
+                return value ? self(self, *value) : std::string_view{};
+            }
+            if (stalium::hir::is_native_algebraic(storage, typeTable,
+                                                  checked.module.nominalTypes)) {
+                if (const auto option = stalium::hir::option_payload(storage, typeTable)) {
+                    return self(self, *option);
+                }
+                if (const auto result = stalium::hir::result_value(storage, typeTable)) {
+                    if (const auto problem = self(self, *result); !problem.empty()) {
+                        return problem;
+                    }
+                    return self(self, *stalium::hir::result_error(storage, typeTable));
+                }
+                for (const auto &item :
+                     stalium::hir::enum_cases(storage, typeTable, checked.module.nominalTypes)) {
+                    for (const auto payload : item.payload) {
+                        if (const auto problem = self(self, payload); !problem.empty()) {
+                            return problem;
+                        }
+                    }
+                }
                 return {};
             }
-            if (shape.kind == stalium::hir::StructuralKind::Function &&
-                std::ranges::all_of(shape.arguments,
-                                    [&](auto argument) { return self(self, argument).empty(); })) {
+            if (const auto payload = stalium::hir::native_nullable_payload(
+                    storage, typeTable, checked.module.nominalTypes)) {
+                return self(self, *payload);
+            }
+            if (stalium::hir::is_managed_reference(storage, typeTable,
+                                                   checked.module.nominalTypes)) {
                 return {};
             }
-            return structural->name;
-        }
-        if (const auto nominal = stalium::hir::nominal_id(storage)) {
-            return checked.module.nominalTypes.at(*nominal).name;
-        }
-        return {};
+            if (const auto *structural = typeTable.find(storage)) {
+                const auto &shape = structural->shape;
+                if (shape.kind == stalium::hir::StructuralKind::Task &&
+                    self(self, shape.arguments.front()).empty()) {
+                    return {};
+                }
+                if (shape.kind == stalium::hir::StructuralKind::Function &&
+                    std::ranges::all_of(shape.arguments, [&](auto argument) {
+                        return self(self, argument).empty();
+                    })) {
+                    return {};
+                }
+                return structural->name;
+            }
+            if (const auto nominal = stalium::hir::nominal_id(storage)) {
+                return checked.module.nominalTypes.at(*nominal).name;
+            }
+            return {};
+        };
+        const auto problem = inspect();
+        activeTypes.erase(storage);
+        return problem;
     };
     const auto report_unsupported = [&](stalium::hir::Type type, stalium::hir::Id source,
                                         stalium::ast::SourceSpan span) {
@@ -153,15 +211,18 @@ int compile_file(std::string_view command, std::string_view path,
         return true;
     };
     for (const auto &expression : checked.module.expressions) {
-        if (expression.kind == stalium::hir::ExprKind::Lambda) {
-            stalium::diagnostics::DiagnosticRenderer::render(
-                std::cerr, program.modules.at(expression.source).source,
-                {stalium::diagnostics::Severity::Error,
-                 "native code generation does not support lambda expressions", expression.span});
-            return compilationError;
-        }
         if (report_unsupported(expression.type, expression.source, expression.span)) {
             return compilationError;
+        }
+    }
+    for (const auto &nominal : checked.module.nominalTypes) {
+        if (!nominal.nativeFields || !nominal.genericParameters.empty()) {
+            continue;
+        }
+        for (const auto &field : *nominal.nativeFields) {
+            if (report_unsupported(field.type, nominal.source, {0, 0})) {
+                return compilationError;
+            }
         }
     }
     for (const auto &function : functions) {
@@ -187,11 +248,15 @@ int compile_file(std::string_view command, std::string_view path,
     auto destination = output;
     if (command == "build" && !destination) {
         auto executable = inputPath;
+#ifdef _WIN32
+        executable.replace_extension(".exe");
+#else
         if (executable.has_extension()) {
             executable.replace_extension();
         } else {
             executable += ".out";
         }
+#endif
         destination = std::move(executable);
     }
     if (destination && std::ranges::any_of(program.modules, [&](const auto &module) {

@@ -38,9 +38,14 @@
 ## Backend milestone
 - LLVM version and binding choice documented.
 - At least one function can be emitted, linked, and executed.
+- Windows x64 produces a PE executable from `.stl`. Tests run the `.exe`
+  directly and check output, exit status, and preservation after a failed build.
 - Debug information points to source lines.
 - Backend does not bypass type checking.
 - A match subject and integer range bounds each evaluate once. Inclusive integer ranges visit the maximum Int endpoint without overflowing.
+- Native indexed Array and Map writes preserve evaluation order and retain managed values through GC.
+- Inherited fields and calls through class and interface references run end to end. Regression cases cover construction, overloads, defaults, and generic interface views.
+- Escaping closures retain captured values through GC. Nested match patterns bind before guards run, and guarded arms leave the required exhaustiveness checks in place.
 
 ## Runtime milestone
 - GC stress tests prove roots are retained and unreachable objects reclaimed.
@@ -48,6 +53,9 @@
 - FFI handles cannot expose stale managed pointers.
 - defer/RAII cleanup is verified on normal return and supported error paths.
 - Async tasks preserve roots across suspension.
+- Young survivors move and roots, interior references, and cached task results are rewritten. Old collection reclaims an unreachable promoted graph while the mutator continues between safepoints.
+- Task scopes drain children, nested joins make progress, and cancellation reaches running and queued children. Explicit native threads join at context shutdown.
+- Regular-file reads and timers start on demand. Pending timer waits observe cancellation. A nested join or an I/O wait can finish while another queued job is waiting for the caller to request cancellation.
 
 ## Release milestone
 - Clean checkout builds reproducibly.

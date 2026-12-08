@@ -1,9 +1,11 @@
+# Clang-tidy 21.1.6 fails in macOS 26.5 SDK headers when the trailing-return style check runs.
 Checks: >
   -*,
   bugprone-*,
   clang-analyzer-*,
   cppcoreguidelines-*,
   modernize-*,
+  -modernize-use-trailing-return-type,
   performance-*,
   portability-*,
   readability-*

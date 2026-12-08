@@ -150,12 +150,25 @@ match (outcome) {
 }
 ```
 
-Arms use `pattern => simpleStatement` or `pattern => { statements }`. A newline
-or comma can separate arms. For a single-statement arm, a semicolon also
-works.
-Patterns accept identifiers, `_`, literals, qualified case names, and
-positional constructor patterns. Parentheses can group a pattern. Constructor
-arguments are patterns, so the parser can represent nested patterns.
+Arms use `pattern => simpleStatement` or `pattern => { statements }`.
+An optional `if (condition)` between the pattern and `=>` is a Boolean guard.
+The guard can use names bound by the pattern. A false guard advances to the
+next arm. A newline or comma can separate arms. For a single-statement arm,
+a semicolon also works.
+
+Match subjects are `Bool`, `Option`, `Result`, or a nonempty enum. Use `_` to
+discard a value. Enum, `Option` and `Result` cases may be bare or qualified. Constructor arguments
+can bind names, discard values with `_`, match compatible literals, or
+contain further constructor patterns. Parentheses can group a pattern.
+Guarded arms contribute no coverage to exhaustiveness.
+
+```stalium
+match (outcome) {
+    Ok(Some(value)) if (value > 0) => consume(value)
+    Ok(_) => {}
+    Err(error) => report(error)
+}
+```
 
 ## Collection literals
 

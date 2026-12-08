@@ -42,14 +42,16 @@ std::string_view kind_name(hir::ExprKind kind) {
         return "lambda";
     case hir::ExprKind::FunctionReference:
         return "function-reference";
+    case hir::ExprKind::ConvertFunction:
+        return "convert-function";
     case hir::ExprKind::IndirectCall:
         return "indirect-call";
+    case hir::ExprKind::Concurrency:
+        return "concurrency";
     case hir::ExprKind::Await:
         return "await";
-    case hir::ExprKind::IntArray:
-        return "int-array";
-    case hir::ExprKind::DynamicIntArray:
-        return "dynamic-int-array";
+    case hir::ExprKind::ArrayLiteral:
+        return "array-literal";
     case hir::ExprKind::Null:
         return "null";
     case hir::ExprKind::Empty:
@@ -66,10 +68,14 @@ std::string_view kind_name(hir::ExprKind kind) {
         return "field";
     case hir::ExprKind::AssignField:
         return "assign-field";
+    case hir::ExprKind::UpcastReference:
+        return "upcast-reference";
     case hir::ExprKind::MethodCall:
         return "method-call";
     case hir::ExprKind::ConstructClass:
         return "construct-class";
+    case hir::ExprKind::InitializeClass:
+        return "initialize-class";
     case hir::ExprKind::EnumCase:
         return "enum-case";
     case hir::ExprKind::EnumTag:
@@ -94,10 +100,10 @@ std::string_view kind_name(hir::ExprKind kind) {
         return "variant-error";
     case hir::ExprKind::PropagateResult:
         return "propagate-result";
-    case hir::ExprKind::StringIntMap:
-        return "string-int-map";
-    case hir::ExprKind::StringSet:
-        return "string-set";
+    case hir::ExprKind::MapLiteral:
+        return "map-literal";
+    case hir::ExprKind::SetLiteral:
+        return "set-literal";
     case hir::ExprKind::MapLookup:
         return "map-lookup";
     case hir::ExprKind::Contains:
@@ -106,6 +112,8 @@ std::string_view kind_name(hir::ExprKind kind) {
         return "collection-length";
     case hir::ExprKind::Index:
         return "index";
+    case hir::ExprKind::AssignIndex:
+        return "assign-index";
     case hir::ExprKind::ArrayLength:
         return "array-length";
     case hir::ExprKind::Print:
@@ -193,6 +201,9 @@ template <class Module> void expressions(std::ostream &out, const Module &module
         for (const auto argument : expr.typeArguments) {
             out << " type-arg=" << type_name(module, argument);
         }
+        for (const auto &target : expr.dispatchTargets) {
+            out << " dispatch=" << type_name(module, target.receiver) << ':' << target.function;
+        }
         out << " source=" << expr.source;
         span(out, expr.span);
         out << '\n';
@@ -246,8 +257,13 @@ void statements(std::ostream &out, const std::vector<hir::Stmt> &body, const std
         for (const auto &arm : stmt.arms) {
             out << nested << "arm";
             operand(out, arm.condition);
+            if (arm.guard) {
+                out << " if";
+                operand(out, arm.guard);
+            }
             span(out, arm.span);
             out << '\n';
+            statements(out, arm.bindings, nested + "  ");
             statements(out, arm.body, nested + "  ");
         }
     }

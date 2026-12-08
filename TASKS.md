@@ -68,7 +68,7 @@ nominal members, concrete associated types, aliases, and constrained
 generics. User-defined generic parameters and overload resolution are
 checked across declarations and calls. Source diagnostics gate operations
 whose native layout or lowering is pending. Further work on dependent
-associated type projections, nested patterns, native layouts, and
+associated type projections, additional native layouts, and
 constructor initialization guarantees is tracked in the design register.
 
 ## M5+ — Backend and runtime
@@ -88,18 +88,37 @@ supported Option, Result, payload Enum and Class values.
 
 ST-055 delivers precise root frames, allocation safepoints, LLVM stack-map
 records, and write barriers for managed fields, including nested algebraic
-fields in concrete and generic classes. The nonmoving generational collector
-scans registered root frames and traces compiler-emitted field offsets.
-Moving and concurrent collection remain separate M8 work.
+fields in concrete and generic classes. The collector scans registered root
+frames and traces compiler-emitted field offsets.
 
 ST-056 delivers lazy native Task<T> layouts and expression-level await
-lowering. The single-threaded executor advances dependencies iteratively.
-The collector retains pending arguments, suspended roots, and cached result
-roots. Worker scheduling, cancellation, and task groups remain tracked as
-structured concurrency work.
+lowering. Each context advances dependencies iteratively. The collector
+retains pending arguments, suspended roots, and cached result roots.
 
 The developer tools include HIR, MIR and LLVM IR dumps and a native test
 runner that discovers `*.test.stl` files.
+
+### Moving GC and native concurrency
+
+- [x] Young-generation evacuation and precise root and heap reference updates.
+- [x] Old-generation snapshot marking and reclamation on a background worker.
+- [x] Structured task groups with cooperative cancellation and scoped joins.
+- [x] Bounded work-stealing CPU scheduling and joining isolated native threads.
+- [x] Lazy regular-file byte reads and timers with separate I/O services.
+- [ ] General socket and descriptor readiness, resumable worker callbacks, and shared-heap concurrency.
+
+See [verification and remaining scope](PROGRESS.md#moving-gc-and-native-concurrency).
+
+### Native language expansion
+
+- [x] Typed native storage and GC tracing for general Array, Map and Set layouts.
+- [x] Native indexed Array and Map writes, including compound updates.
+- [x] Inherited class layouts, base initialization and dynamic method dispatch.
+- [x] Interface dispatch, including default bodies and compatible generic views.
+- [x] Native closures with managed, by-value capture environments.
+- [x] Nested and guarded patterns for finite native matches.
+
+See [validation and remaining scope](PROGRESS.md#native-language-expansion).
 
 ## Release gates
 - [x] ST-090 Language conformance suite.

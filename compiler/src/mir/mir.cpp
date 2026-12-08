@@ -273,22 +273,38 @@ class Lowerer {
         std::optional<Id> exit;
         for (const auto &arm : statement.arms) {
             auto selected = current;
+            const auto next =
+                arm.condition || arm.guard ? std::optional(new_block()) : std::nullopt;
             if (arm.condition) {
                 selected = new_block();
-                const auto next = new_block();
                 const auto condition = lower_expression(*arm.condition, current);
-                terminate(current, {Flow::Branch, condition, selected, next, arm.span});
-                current = next;
+                terminate(current, {Flow::Branch, condition, selected, *next, arm.span});
             }
-            if (const auto end = lower_body(arm.body, selected, targets)) {
+            selected = lower_body(arm.bindings, selected, targets).value();
+            bool entersBody = true;
+            if (arm.guard) {
+                const auto guard = lower_expression(*arm.guard, selected);
+                entersBody = expressions_[guard].type != hir::Type::Never;
+                if (entersBody) {
+                    const auto body = new_block();
+                    terminate(selected, {Flow::Branch, guard, body, *next, arm.span});
+                    selected = body;
+                } else {
+                    terminate(selected,
+                              {.flow = Flow::Unreachable, .value = guard, .span = arm.span});
+                }
+            }
+            if (const auto end =
+                    entersBody ? lower_body(arm.body, selected, targets) : std::nullopt) {
                 if (!exit) {
                     exit = new_block();
                 }
                 jump(*end, *exit, arm.span);
             }
-            if (!arm.condition) {
+            if (!next) {
                 return exit;
             }
+            current = *next;
         }
         throw std::logic_error("a typed match must be exhaustive");
     }
@@ -307,6 +323,12 @@ bool verify_call(const Module &module, const hir::Expr &expression) {
         return false;
     }
     const auto &signature = module.functions[expression.target].signature;
+    if (expression.text == "initialize-base" &&
+        (expression.kind != hir::ExprKind::Call || signature.asynchronous ||
+         signature.result != hir::Type::Unit || signature.params.empty() ||
+         !hir::is_native_class(signature.params.front(), module.nominalTypes))) {
+        return false;
+    }
     if (signature.foreignC != (expression.kind == hir::ExprKind::ForeignCall) ||
         (signature.asynchronous
              ? hir::task_payload(expression.type, module.types) != signature.result
@@ -332,6 +354,37 @@ bool has_supported_algebraic_layout(const Module &module, hir::Type type) {
     return !structural || structural->shape.kind != hir::StructuralKind::NominalInstance ||
            (structural->shape.declaration < module.nominalTypes.size() &&
             module.nominalTypes[structural->shape.declaration].kind != ast::NominalKind::Enum);
+}
+
+bool callable_conversion(const Module &module, hir::Type from, hir::Type to, unsigned depth = 0) {
+    if (from == to) {
+        return true;
+    }
+    if (depth == 64) {
+        return false;
+    }
+    if (hir::is_managed_reference(from, module.types, module.nominalTypes) &&
+        hir::is_managed_reference(to, module.types, module.nominalTypes) &&
+        hir::is_reference_upcast(from, to, module.nominalTypes)) {
+        return true;
+    }
+    const auto *source = module.types.find(from);
+    const auto *target = module.types.find(to);
+    if (!source || !target || source->shape.kind != hir::StructuralKind::Function ||
+        target->shape.kind != hir::StructuralKind::Function ||
+        source->shape.asynchronous != target->shape.asynchronous ||
+        source->shape.arguments.empty() ||
+        source->shape.arguments.size() != target->shape.arguments.size()) {
+        return false;
+    }
+    const auto &inputs = source->shape.arguments;
+    const auto &outputs = target->shape.arguments;
+    for (Id index = 0; index + 1 < inputs.size(); ++index) {
+        if (!callable_conversion(module, outputs[index], inputs[index], depth + 1)) {
+            return false;
+        }
+    }
+    return callable_conversion(module, inputs.back(), outputs.back(), depth + 1);
 }
 
 bool verify_expression_shape(const Module &module, const Function &function,
@@ -362,6 +415,10 @@ bool verify_expression_shape(const Module &module, const Function &function,
     const auto option = [&](Type type) { return hir::option_payload(type, module.types); };
     const auto result = [&](Type type) { return hir::result_value(type, module.types); };
     const auto error = [&](Type type) { return hir::result_error(type, module.types); };
+    const auto collection = [&](Type type, hir::StructuralKind kind, Id index = 0) {
+        return hir::collection_argument(type, module.types, kind, index);
+    };
+    using hir::StructuralKind;
     switch (expr.kind) {
     case ExprKind::Integer:
         return count == 0 && hir::integer_width(expr.type) != 0;
@@ -390,25 +447,36 @@ bool verify_expression_shape(const Module &module, const Function &function,
                (operand_type(1) == expr.type || operand_type(2) == expr.type);
     case ExprKind::TypeTest:
         return count == 1 && expr.type == Type::Bool && (expr.integer == 0 || expr.integer == 1) &&
-               (expr.text.empty() || (expr.text == "present" && nullable(operand_type(0))));
+               (expr.text.empty() || (expr.text == "present" && nullable(operand_type(0))) ||
+                (expr.text == "runtime-type" && expr.typeOperand &&
+                 hir::is_managed_reference(operand_type(0), module.types, module.nominalTypes) &&
+                 hir::is_managed_reference(*expr.typeOperand, module.types, module.nominalTypes)));
     case ExprKind::Call:
     case ExprKind::ForeignCall:
         return verify_call(module, expr);
     case ExprKind::Lambda:
-        return false;
     case ExprKind::FunctionReference: {
         const auto *type = module.types.find(expr.type);
-        if (count != 0 || !type || type->shape.kind != hir::StructuralKind::Function ||
+        if ((expr.kind == ExprKind::FunctionReference && count != 0) || !type ||
+            type->shape.kind != hir::StructuralKind::Function ||
             expr.target >= module.functions.size()) {
             return false;
         }
         const auto &signature = module.functions[expr.target].signature;
         const auto &arguments = type->shape.arguments;
-        return !signature.foreignC && signature.asynchronous == type->shape.asynchronous &&
-               arguments.size() == signature.params.size() + 1 &&
-               arguments.back() == signature.result &&
-               std::ranges::equal(signature.params,
-                                  std::span(arguments).first(arguments.size() - 1));
+        if (signature.foreignC || signature.asynchronous != type->shape.asynchronous ||
+            arguments.empty() || signature.params.size() + 1 != arguments.size() + count ||
+            arguments.back() != signature.result ||
+            !std::ranges::equal(std::span(signature.params).first(arguments.size() - 1),
+                                std::span(arguments).first(arguments.size() - 1))) {
+            return false;
+        }
+        for (Id index = 0; index < count; ++index) {
+            if (operand_type(index) != signature.params[arguments.size() - 1 + index]) {
+                return false;
+            }
+        }
+        return true;
     }
     case ExprKind::IndirectCall: {
         const auto *type = count ? module.types.find(operand_type(0)) : nullptr;
@@ -426,39 +494,51 @@ bool verify_expression_shape(const Module &module, const Function &function,
         }
         return true;
     }
+    case ExprKind::ConvertFunction: {
+        const auto *shape = module.types.find(expr.type);
+        return count == 1 && shape && shape->shape.kind == hir::StructuralKind::Function &&
+               callable_conversion(module, operand_type(0), expr.type);
+    }
     case ExprKind::Await:
         return count == 1 && hir::task_payload(operand_type(0), module.types) == expr.type &&
                function.signature.asynchronous;
-    case ExprKind::IntArray:
-    case ExprKind::DynamicIntArray:
-        return expr.type == Type::IntArray && std::ranges::all_of(expr.operands, [&](Id id) {
-                   const auto &item = module.expressions[id];
-                   return item.type == Type::Int && (expr.kind == ExprKind::DynamicIntArray ||
-                                                     item.kind == ExprKind::Integer);
+    case ExprKind::ArrayLiteral: {
+        const auto element = collection(expr.type, StructuralKind::Array);
+        return element && *element != Type::Never && std::ranges::all_of(expr.operands, [&](Id id) {
+                   return module.expressions[id].type == *element;
                });
-    case ExprKind::StringIntMap:
-        if (expr.type != Type::StringIntMap || count % 2 != 0) {
+    }
+    case ExprKind::MapLiteral: {
+        const auto key = collection(expr.type, StructuralKind::Map);
+        const auto value = collection(expr.type, StructuralKind::Map, 1);
+        if (!key || !value || *value == Type::Never || count % 2 != 0 ||
+            !hir::is_native_collection_key(*key, module.types, module.nominalTypes)) {
             return false;
         }
         for (Id index = 0; index < count; index += 2) {
-            if (operand_type(index) != Type::String || operand_type(index + 1) != Type::Int) {
+            if (operand_type(index) != *key || operand_type(index + 1) != *value) {
                 return false;
             }
         }
         return true;
-    case ExprKind::StringSet:
-        return expr.type == Type::StringSet && std::ranges::all_of(expr.operands, [&](Id id) {
-                   return module.expressions[id].type == Type::String;
-               });
+    }
+    case ExprKind::SetLiteral: {
+        const auto key = collection(expr.type, StructuralKind::Set);
+        return key && hir::is_native_collection_key(*key, module.types, module.nominalTypes) &&
+               std::ranges::all_of(expr.operands,
+                                   [&](Id id) { return module.expressions[id].type == *key; });
+    }
     case ExprKind::MapLookup:
-        return count == 2 && expr.type == Type::Int && operand_type(0) == Type::StringIntMap &&
-               operand_type(1) == Type::String;
+        return count == 2 && collection(operand_type(0), StructuralKind::Map, 1) == expr.type &&
+               collection(operand_type(0), StructuralKind::Map) == operand_type(1);
     case ExprKind::Contains:
-        return count == 2 && expr.type == Type::Bool && operand_type(1) == Type::String &&
-               (operand_type(0) == Type::StringIntMap || operand_type(0) == Type::StringSet);
+        return count == 2 && expr.type == Type::Bool &&
+               (collection(operand_type(0), StructuralKind::Map) == operand_type(1) ||
+                collection(operand_type(0), StructuralKind::Set) == operand_type(1));
     case ExprKind::CollectionLength:
         return count == 1 && expr.type == Type::Int &&
-               (operand_type(0) == Type::StringIntMap || operand_type(0) == Type::StringSet);
+               (collection(operand_type(0), StructuralKind::Map) ||
+                collection(operand_type(0), StructuralKind::Set));
     case ExprKind::Null:
         return count == 0 && nullable(expr.type).has_value();
     case ExprKind::Empty:
@@ -482,9 +562,7 @@ bool verify_expression_shape(const Module &module, const Function &function,
                    (native_algebraic(expr.type) && option(expr.type) == type);
         }
         return expr.type == Type::IntOption && expr.text == "length" &&
-               (operand_type(0) == Type::NullableIntArray ||
-                operand_type(0) == Type::NullableStringIntMap ||
-                operand_type(0) == Type::NullableStringSet);
+               hir::is_collection(nullable(operand_type(0)).value_or(Type::Error), module.types);
     }
     case ExprKind::Field:
     case ExprKind::AssignField: {
@@ -497,14 +575,56 @@ bool verify_expression_shape(const Module &module, const Function &function,
                (store ? expr.type == Type::Unit && operand_type(1) == (*fields)[expr.target].type
                       : expr.type == (*fields)[expr.target].type);
     }
-    case ExprKind::MethodCall:
-        return false;
-    case ExprKind::ConstructClass: {
-        const auto *fields = class_fields(expr.type);
-        if (!fields || hir::nominal_id(expr.type) != expr.target) {
+    case ExprKind::UpcastReference:
+        return count == 1 &&
+               hir::is_managed_reference(expr.type, module.types, module.nominalTypes) &&
+               hir::is_managed_reference(operand_type(0), module.types, module.nominalTypes) &&
+               hir::is_reference_upcast(operand_type(0), expr.type, module.nominalTypes);
+    case ExprKind::MethodCall: {
+        if (count == 0 || expr.integer != 1) {
             return false;
         }
-        Id initializer = 0;
+        const auto receiver = operand_type(0);
+        if (!hir::is_native_class(receiver, module.nominalTypes) &&
+            !hir::is_native_interface(receiver, module.nominalTypes)) {
+            return false;
+        }
+        std::unordered_set<Type> seen;
+        return std::ranges::all_of(expr.dispatchTargets, [&](const auto &target) {
+            if (!seen.insert(target.receiver).second ||
+                !hir::is_native_class(target.receiver, module.nominalTypes) ||
+                !hir::is_reference_upcast(target.receiver, receiver, module.nominalTypes) ||
+                target.function >= module.functions.size()) {
+                return false;
+            }
+            const auto &callee = module.functions[target.function].signature;
+            const auto result = callee.asynchronous ? hir::task_payload(expr.type, module.types)
+                                                    : std::optional(expr.type);
+            if (callee.foreignC || callee.params.size() != count ||
+                !hir::is_reference_upcast(target.receiver, callee.params.front(),
+                                          module.nominalTypes) ||
+                !result || !hir::is_reference_upcast(callee.result, *result, module.nominalTypes)) {
+                return false;
+            }
+            for (Id index = 1; index < count; ++index) {
+                if (!hir::is_reference_upcast(operand_type(index), callee.params[index],
+                                              module.nominalTypes)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+    case ExprKind::ConstructClass: {
+        const auto *fields = class_fields(expr.type);
+        return fields && count == 0 && hir::nominal_id(expr.type) == expr.target;
+    }
+    case ExprKind::InitializeClass: {
+        const auto *fields = count ? class_fields(operand_type(0)) : nullptr;
+        if (!fields || expr.type != Type::Unit || hir::nominal_id(operand_type(0)) != expr.target) {
+            return false;
+        }
+        Id initializer = 1;
         for (const auto &field : *fields) {
             if (field.hasInitializer &&
                 (initializer == count || operand_type(initializer++) != field.type)) {
@@ -571,17 +691,44 @@ bool verify_expression_shape(const Module &module, const Function &function,
                native_algebraic(operand_type(0)) && native_algebraic(function.signature.result) &&
                error(function.signature.result) == error(operand_type(0));
     case ExprKind::Index:
-        return count == 2 && expr.type == Type::Int && operand_type(0) == Type::IntArray &&
+        return count == 2 && collection(operand_type(0), StructuralKind::Array) == expr.type &&
                operand_type(1) == Type::Int;
+    case ExprKind::AssignIndex:
+        return count == 3 && expr.type == Type::Unit &&
+               ((collection(operand_type(0), StructuralKind::Array) == operand_type(2) &&
+                 operand_type(1) == Type::Int) ||
+                (collection(operand_type(0), StructuralKind::Map, 1) == operand_type(2) &&
+                 collection(operand_type(0), StructuralKind::Map) == operand_type(1)));
     case ExprKind::ArrayLength:
-        return count == 1 && expr.type == Type::Int && operand_type(0) == Type::IntArray;
+        return count == 1 && expr.type == Type::Int &&
+               collection(operand_type(0), StructuralKind::Array).has_value();
+    case ExprKind::Concurrency: {
+        const auto *signature = hir::concurrency_signature(expr.target);
+        if (!signature || expr.type != signature->result || count != signature->arity) {
+            return false;
+        }
+        for (Id index = 0; index < count; ++index) {
+            if (signature->callback != index) {
+                if (operand_type(index) != signature->parameters[index]) {
+                    return false;
+                }
+                continue;
+            }
+            const auto *callback = module.types.find(operand_type(index));
+            if (!callback || callback->shape.kind != StructuralKind::Function ||
+                callback->shape.asynchronous || callback->shape.arguments.size() != 2 ||
+                callback->shape.arguments[0] != signature->callbackArgument ||
+                callback->shape.arguments[1] != Type::Int) {
+                return false;
+            }
+        }
+        return true;
+    }
     case ExprKind::Print:
-        return count == 1 && expr.type == Type::Unit && operand_type(0) != Type::Unit &&
-               operand_type(0) != Type::Never && operand_type(0) != Type::IntArray &&
-               operand_type(0) != Type::StringIntMap && operand_type(0) != Type::StringSet &&
-               !module.types.find(operand_type(0)) && !native_algebraic(operand_type(0)) &&
-               operand_type(0) != Type::IntTask && !hir::nominal_id(operand_type(0)) &&
-               !nullable(operand_type(0));
+        return count == 1 && expr.type == Type::Unit &&
+               (hir::integer_width(operand_type(0)) != 0 || operand_type(0) == Type::Float32 ||
+                operand_type(0) == Type::Float64 || operand_type(0) == Type::Bool ||
+                operand_type(0) == Type::Char || operand_type(0) == Type::String);
     }
     return false;
 }
@@ -622,8 +769,17 @@ Module lower(hir::Module module) {
 }
 
 RootPaths managed_paths(const Module &module, hir::Type type) {
+    const auto callable = [&](hir::Type candidate) {
+        const auto type = hir::storage_type(candidate, module.nominalTypes);
+        const auto *shape = module.types.find(
+            hir::native_nullable_payload(type, module.types, module.nominalTypes).value_or(type));
+        return shape && shape->shape.kind == hir::StructuralKind::Function;
+    };
     if (hir::is_managed_reference(type, module.types, module.nominalTypes)) {
         return {RootPath{}};
+    }
+    if (callable(type)) {
+        return {RootPath{1}};
     }
     if (!hir::is_native_algebraic(type, module.types, module.nominalTypes)) {
         return {};
@@ -639,6 +795,10 @@ RootPaths managed_paths(const Module &module, hir::Type type) {
         }
         if (hir::is_managed_reference(fieldType, module.types, module.nominalTypes)) {
             paths.emplace_back();
+            return paths;
+        }
+        if (callable(fieldType)) {
+            paths.push_back({1});
             return paths;
         }
         const auto field = [&](Id index, hir::Type payload) {

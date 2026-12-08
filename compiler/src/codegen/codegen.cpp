@@ -15,6 +15,7 @@ namespace {
 
 using hir::ExprKind;
 using hir::Id;
+using hir::StructuralKind;
 using hir::Type;
 
 constexpr std::string_view hexDigits = "0123456789ABCDEF";
@@ -59,6 +60,9 @@ std::string_view llvm_builtin_type(Type type) {
     case Type::NullableStringIntMap:
     case Type::NullableStringSet:
     case Type::IntTask:
+    case Type::TaskGroup:
+    case Type::ScopedTask:
+    case Type::NativeThread:
         return "ptr";
     case Type::Unit:
     case Type::Never:
@@ -169,16 +173,22 @@ class Emitter {
         for (const auto &expr : module_.expressions) {
             emit_aggregate_layout(expr.type);
         }
+        emit_collection_metadata();
         emit_integer_division();
         emit_integer_shifts();
         emit_integer_power();
         emit_class_layouts();
+        emit_dispatch_functions();
+        emit_type_tests();
+        std::set<Id> callableTargets;
         for (Id id = 0; id < module_.expressions.size(); ++id) {
             const auto &expr = module_.expressions[id];
             if (expr.kind == ExprKind::String) {
                 string_constant(id, expr.text);
-            } else if (expr.kind == ExprKind::IntArray) {
-                array_constant(id, expr);
+            } else if ((expr.kind == ExprKind::Lambda ||
+                        expr.kind == ExprKind::FunctionReference) &&
+                       callableTargets.insert(expr.target).second) {
+                emit_callable(expr);
             }
         }
         for (Id id = 0; id < module_.functions.size(); ++id) {
@@ -190,7 +200,7 @@ class Emitter {
             function(id, compiled);
         }
         out_ << "\ndefine i32 @main() {\nentry:\n"
-                "  %runtime = call ptr @stalium_runtime_v1_create()\n"
+                "  %runtime = call ptr @stalium_runtime_v1_create_moving()\n"
                 "  %ready = icmp ne ptr %runtime, null\n"
                 "  br i1 %ready, label %run, label %trap\n"
                 "trap:\n"
@@ -233,9 +243,11 @@ class Emitter {
         if (hir::task_payload(storage, module_.types)) {
             return "ptr";
         }
-        if (const auto *shape = module_.types.find(storage);
+        if (const auto *shape = module_.types.find(
+                hir::native_nullable_payload(storage, module_.types, module_.nominalTypes)
+                    .value_or(storage));
             shape && shape->shape.kind == hir::StructuralKind::Function) {
-            return "ptr";
+            return "{ ptr, ptr }";
         }
         if (storage != Type::IntOption && storage != Type::IntStringResult &&
             (hir::option_payload(storage, module_.types) ||
@@ -418,30 +430,36 @@ finish:
 
     void emit_output_support() {
         out_ << R"ir(%st.string = type { i64, [0 x i8] }
-%st.int_array = type { i64, [0 x i64] }
 %st.option = type { i1, i64 }
 %st.result = type { i1, i64, ptr }
-declare ptr @stalium_runtime_v1_create()
+declare ptr @stalium_runtime_v1_create_moving()
 declare void @stalium_runtime_v1_destroy(ptr)
 declare void @llvm.experimental.stackmap(i64, i32, ...)
-declare ptr @stalium_runtime_v1_gc_int_array(ptr, i64)
+declare ptr @llvm.stacksave.p0()
+declare void @llvm.stackrestore.p0(ptr)
+declare ptr @stalium_runtime_v1_gc_array(ptr, i64, i64, ptr, i64)
+declare ptr @stalium_runtime_v1_gc_table(ptr, i64, i64, ptr, i64, ptr)
+declare i32 @stalium_runtime_v1_table_put(ptr, ptr, ptr, ptr)
+declare ptr @stalium_runtime_v1_table_find(ptr, ptr)
+declare i64 @stalium_runtime_v1_table_length(ptr)
 declare ptr @stalium_runtime_v1_gc_object(ptr, i64, ptr, i64)
 declare void @stalium_runtime_v1_gc_write_barrier(ptr, ptr)
-declare i32 @stalium_runtime_v1_gc_push(ptr, ptr, i64)
+declare i32 @stalium_runtime_v1_gc_push_moving(ptr, ptr, i64)
 declare void @stalium_runtime_v1_gc_pop(ptr)
-declare ptr @stalium_runtime_v1_task_create_typed(ptr, ptr, i64, i64, i64, i64)
+declare ptr @stalium_runtime_v1_task_create_relocatable(ptr, ptr, i64, i64, i64, ptr, i64)
 declare ptr @stalium_runtime_v1_task_frame(ptr)
 declare ptr @stalium_runtime_v1_task_roots(ptr)
 declare ptr @stalium_runtime_v1_task_typed_result(ptr, ptr)
 declare ptr @stalium_runtime_v1_task_await_typed(ptr, ptr)
-declare ptr @stalium_runtime_v1_map_create(ptr)
-declare ptr @stalium_runtime_v1_set_create(ptr)
-declare i32 @stalium_runtime_v1_map_put(ptr, ptr, i64)
-declare ptr @stalium_runtime_v1_map_get(ptr, ptr)
-declare i64 @stalium_runtime_v1_map_length(ptr)
-declare i32 @stalium_runtime_v1_set_add(ptr, ptr)
-declare i32 @stalium_runtime_v1_set_contains(ptr, ptr)
-declare i64 @stalium_runtime_v1_set_length(ptr)
+declare i32 @stalium_runtime_v1_with_task_group(ptr, ptr, ptr, ptr)
+declare ptr @stalium_runtime_v1_group_spawn(ptr, ptr, ptr, i64)
+declare ptr @stalium_runtime_v1_group_join(ptr, ptr, ptr)
+declare i32 @stalium_runtime_v1_group_cancel(ptr, ptr)
+declare i32 @stalium_runtime_v1_is_cancelled(ptr)
+declare ptr @stalium_runtime_v1_thread_start(ptr, ptr, i64)
+declare ptr @stalium_runtime_v1_thread_join(ptr, ptr)
+declare ptr @stalium_runtime_v1_async_read_byte(ptr, ptr, i64)
+declare ptr @stalium_runtime_v1_async_sleep(ptr, i64)
 declare i32 @putchar(i32)
 declare i32 @puts(ptr)
 declare i32 @memcmp(ptr, ptr, i64)
@@ -474,19 +492,7 @@ success:
   ret void
 }
 
-define internal ptr @st_new_array(ptr %runtime, i64 %length) {
-entry:
-  %array = call ptr @stalium_runtime_v1_gc_int_array(ptr %runtime, i64 %length)
-  %valid = icmp ne ptr %array, null
-  br i1 %valid, label %success, label %trap
-trap:
-  call void @llvm.trap()
-  unreachable
-success:
-  ret ptr %array
-}
-
-define internal i64 @st_array_index(ptr %array, i64 %index) {
+define internal void @st_array_check(ptr %array, i64 %index) {
 entry:
   %length = load i64, ptr %array
   %valid = icmp ult i64 %index, %length
@@ -495,9 +501,7 @@ trap:
   call void @llvm.trap()
   unreachable
 read:
-  %cell = getelementptr %st.int_array, ptr %array, i32 0, i32 1, i64 %index
-  %value = load i64, ptr %cell
-  ret i64 %value
+  ret void
 }
 
 define internal void @st_print_string(ptr %string) {
@@ -592,22 +596,69 @@ end:
         out_ << "\" }\n";
     }
 
-    void array_constant(Id id, const hir::Expr &expr) {
-        const auto length = expr.operands.size();
-        out_ << "@.array" << id << " = private unnamed_addr constant { i64, [" << length
-             << " x i64] } { i64 " << length << ", [" << length << " x i64] ";
-        if (length == 0) {
-            out_ << "zeroinitializer }\n";
-            return;
-        }
-        out_ << '[';
-        for (Id index = 0; index < length; ++index) {
-            if (index != 0) {
-                out_ << ", ";
+    std::optional<Type> collection_argument(Type type, StructuralKind kind, Id index = 0) const {
+        return hir::collection_argument(type, module_.types, kind, index);
+    }
+
+    std::string storage_size(Type type) const {
+        return "ptrtoint (ptr getelementptr (" + llvm_type(type) + ", ptr null, i32 1) to i64)";
+    }
+
+    static std::string table_equality_symbol(Type key) {
+        return "@st_key_equal" + std::to_string(static_cast<std::uint32_t>(key));
+    }
+
+    static std::string collection_offsets(Type type) {
+        return "@.collection_refs" + std::to_string(static_cast<std::uint32_t>(type));
+    }
+
+    void emit_collection_metadata() {
+        std::set<Type> keys;
+        std::set<Type> values;
+        for (const auto &function : module_.functions) {
+            if (function.signature.asynchronous) {
+                values.insert(function.signature.result);
             }
-            out_ << "i64 " << module_.expressions[expr.operands[index]].integer;
         }
-        out_ << "] }\n";
+        for (const auto &expr : module_.expressions) {
+            if (expr.kind == ExprKind::ArrayLiteral) {
+                values.insert(collection_argument(expr.type, StructuralKind::Array).value());
+            } else if (expr.kind == ExprKind::MapLiteral) {
+                keys.insert(collection_argument(expr.type, StructuralKind::Map).value());
+                values.insert(collection_argument(expr.type, StructuralKind::Map, 1).value());
+            } else if (expr.kind == ExprKind::SetLiteral) {
+                keys.insert(collection_argument(expr.type, StructuralKind::Set).value());
+            }
+        }
+        for (const auto key : keys) {
+            emit_aggregate_layout(key);
+            const auto layout = llvm_type(key);
+            nextTemp_ = 0;
+            out_ << "define internal zeroext i1 " << table_equality_symbol(key)
+                 << "(ptr %a, ptr %b) {\nentry:\n"
+                 << "  %left = load " << layout << ", ptr %a\n"
+                 << "  %right = load " << layout << ", ptr %b\n";
+            const auto equal = equal_value(key, "%left", "%right");
+            out_ << "  ret i1 " << equal << "\n}\n";
+        }
+        for (const auto value : values) {
+            emit_aggregate_layout(value);
+            const auto references = mir::managed_paths(module_, value);
+            if (references.empty()) {
+                continue;
+            }
+            out_ << collection_offsets(value) << " = private constant [" << references.size()
+                 << " x i64] [";
+            for (Id index = 0; index < references.size(); ++index) {
+                out_ << (index == 0 ? "" : ", ") << "i64 ptrtoint (ptr getelementptr ("
+                     << llvm_type(value) << ", ptr null, i32 0";
+                for (const auto field : references[index]) {
+                    out_ << ", i32 " << field;
+                }
+                out_ << ") to i64)";
+            }
+            out_ << "]\n";
+        }
     }
 
     static std::string class_layout(Id nominal) {
@@ -618,7 +669,7 @@ end:
         mir::RootPaths references;
         for (Id index = 0; index < fields.size(); ++index) {
             for (const auto &leaf : mir::managed_paths(module_, fields[index].type)) {
-                mir::RootPath path{index};
+                mir::RootPath path{index + 1};
                 path.insert(path.end(), leaf.begin(), leaf.end());
                 references.push_back(std::move(path));
             }
@@ -637,9 +688,9 @@ end:
                 emit_aggregate_layout(field.type);
             }
             const auto layout = class_layout(id);
-            out_ << layout << " = type { ";
+            out_ << layout << " = type { i64";
             for (Id index = 0; index < fields->size(); ++index) {
-                out_ << (index == 0 ? "" : ", ") << llvm_type((*fields)[index].type);
+                out_ << ", " << llvm_type((*fields)[index].type);
             }
             out_ << " }\n";
             const auto references = reference_fields(*fields);
@@ -662,7 +713,7 @@ end:
     std::string field_address(Id nominal, Id slot, std::string_view receiver) {
         const auto address = temporary();
         out_ << "  " << address << " = getelementptr inbounds " << class_layout(nominal) << ", ptr "
-             << receiver << ", i32 0, i32 " << slot << '\n';
+             << receiver << ", i32 0, i32 " << slot + 1 << '\n';
         return address;
     }
 
@@ -677,10 +728,11 @@ end:
     std::string field(const hir::Expr &expr) {
         const auto theObject = expr.operands.front();
         const auto nominal = *hir::nominal_id(module_.expressions[theObject].type);
-        const auto object = expression(theObject);
+        auto object = expression(theObject);
         if (expr.kind == ExprKind::AssignField) {
             const auto operand = expr.operands[1];
             const auto value = expression(operand);
+            object = reload_expression(theObject, std::move(object));
             const auto address = field_address(nominal, expr.target, object);
             const auto type = module_.expressions[operand].type;
             out_ << "  store " << llvm_type(type) << ' ' << value << ", ptr " << address << '\n';
@@ -694,10 +746,6 @@ end:
     }
 
     std::string construct_class(const hir::Expr &expr) {
-        std::vector<std::string> fields;
-        for (const auto operand : expr.operands) {
-            fields.push_back(expression(operand));
-        }
         const auto nominal = expr.target;
         const auto &types = *module_.nominalTypes[nominal].nativeFields;
         const auto count = reference_fields(types).size();
@@ -709,16 +757,95 @@ end:
              << (count == 0 ? "null" : "@.refs" + std::to_string(nominal)) << ", i64 " << count
              << ")\n";
         const auto result = checked_pointer(raw);
-        Id initializer = 0;
+        out_ << "  store i64 " << nominal << ", ptr " << result << '\n';
+        return result;
+    }
+
+    void initialize_class(const hir::Expr &expr) {
+        auto object = expression(expr.operands.front());
+        const auto nominal = expr.target;
+        const auto &types = *module_.nominalTypes[nominal].nativeFields;
+        Id initializer = 1;
         for (Id index = 0; index < types.size(); ++index) {
             if (!types[index].hasInitializer) {
                 continue;
             }
-            const auto address = field_address(nominal, index, result);
-            out_ << "  store " << llvm_type(types[index].type) << ' ' << fields[initializer++]
-                 << ", ptr " << address << '\n';
+            const auto type = types[index].type;
+            const auto value = expression(expr.operands[initializer++]);
+            object = reload_expression(expr.operands.front(), std::move(object));
+            const auto address = field_address(nominal, index, object);
+            out_ << "  store " << llvm_type(type) << ' ' << value << ", ptr " << address << '\n';
+            if (!mir::managed_paths(module_, type).empty()) {
+                out_ << "  call void @stalium_runtime_v1_gc_write_barrier(ptr %runtime, ptr "
+                     << object << ")\n";
+            }
         }
-        return result;
+    }
+
+    void emit_dispatch_functions() {
+        for (Id id = 0; id < module_.expressions.size(); ++id) {
+            const auto &expr = module_.expressions[id];
+            if (expr.kind != ExprKind::MethodCall) {
+                continue;
+            }
+            const auto result = llvm_type(expr.type);
+            out_ << "\ndefine internal " << result << " @st_dispatch" << id
+                 << "(ptr %runtime, ptr %self";
+            for (Id index = 1; index < expr.operands.size(); ++index) {
+                out_ << ", " << llvm_type(module_.expressions[expr.operands[index]].type) << " %arg"
+                     << index;
+            }
+            out_ << ") {\nentry:\n  %class = load i64, ptr %self\n"
+                    "  switch i64 %class, label %missing [\n";
+            for (const auto &target : expr.dispatchTargets) {
+                const auto nominal = *hir::nominal_id(target.receiver);
+                out_ << "    i64 " << nominal << ", label %class" << nominal << '\n';
+            }
+            out_ << "  ]\nmissing:\n  call void @llvm.trap()\n  unreachable\n";
+            for (const auto &target : expr.dispatchTargets) {
+                const auto nominal = *hir::nominal_id(target.receiver);
+                const auto &function = module_.functions[target.function].signature;
+                out_ << "class" << nominal << ":\n  ";
+                if (result != "void") {
+                    out_ << "%value" << nominal << " = ";
+                }
+                out_ << "call " << result
+                     << (function.asynchronous ? " @st_task_create" : " @st_fn") << target.function
+                     << "(ptr %runtime, ptr %self";
+                for (Id index = 1; index < expr.operands.size(); ++index) {
+                    out_ << ", " << llvm_type(function.params[index]) << " %arg" << index;
+                }
+                out_ << ")\n  ret " << result;
+                if (result != "void") {
+                    out_ << " %value" << nominal;
+                }
+                out_ << '\n';
+            }
+            out_ << "}\n";
+        }
+    }
+
+    void emit_type_tests() {
+        std::set<Type> targets;
+        for (const auto &expr : module_.expressions) {
+            if (expr.kind == ExprKind::TypeTest && expr.text == "runtime-type") {
+                targets.insert(*expr.typeOperand);
+            }
+        }
+        for (const auto target : targets) {
+            out_ << "\ndefine internal i1 @st_is" << *hir::nominal_id(target)
+                 << "(ptr %self) {\nentry:\n  %null = icmp eq ptr %self, null\n"
+                    "  br i1 %null, label %absent, label %lookup\nlookup:\n"
+                    "  %class = load i64, ptr %self\n  switch i64 %class, label %absent [\n";
+            for (Id id = 0; id < module_.nominalTypes.size(); ++id) {
+                const auto candidate = hir::nominal_type(id);
+                if (hir::is_native_class(candidate, module_.nominalTypes) &&
+                    hir::is_reference_upcast(candidate, target, module_.nominalTypes)) {
+                    out_ << "    i64 " << id << ", label %present\n";
+                }
+            }
+            out_ << "  ]\nabsent:\n  ret i1 false\npresent:\n  ret i1 true\n}\n";
+        }
     }
 
     static std::string gc_temporary(Id expression, Id leaf) {
@@ -755,7 +882,7 @@ end:
         }
         const auto result = temporary();
         out_ << "  " << result
-             << " = call i32 @stalium_runtime_v1_gc_push(ptr %runtime, ptr %gcroots, i64 "
+             << " = call i32 @stalium_runtime_v1_gc_push_moving(ptr %runtime, ptr %gcroots, i64 "
              << rootCount_ << ")\n"
              << "  call void @st_require_success(i32 " << result << ")\n";
     }
@@ -780,6 +907,34 @@ end:
             value = field;
         }
         out_ << "  store ptr " << value << ", ptr " << address << '\n';
+    }
+
+    std::string reload_root(Type type, std::string value, const mir::RootPath &path,
+                            const std::string &address) {
+        const auto reference = temporary();
+        out_ << "  " << reference << " = load ptr, ptr " << address << '\n';
+        if (path.empty()) {
+            return reference;
+        }
+        const auto rebuilt = temporary();
+        out_ << "  " << rebuilt << " = insertvalue " << llvm_type(type) << ' ' << value << ", ptr "
+             << reference;
+        for (const auto index : path) {
+            out_ << ", " << index;
+        }
+        out_ << '\n';
+        return rebuilt;
+    }
+
+    // Operand evaluation may allocate. The root is authoritative after a safepoint.
+    std::string reload_expression(Id id, std::string value) {
+        if (const auto found = roots_.expressions.find(id); found != roots_.expressions.end()) {
+            for (Id leaf = 0; leaf < found->second.size(); ++leaf) {
+                value = reload_root(module_.expressions[id].type, std::move(value),
+                                    found->second[leaf], gc_temporary(id, leaf));
+            }
+        }
+        return value;
     }
 
     void publish_local_roots(Id local, Type type, std::string_view value) {
@@ -855,12 +1010,13 @@ end:
         for (Id index = 0; index < signature.params.size(); ++index) {
             out_ << ", " << llvm_type(signature.params[index]) << " %arg" << index;
         }
-        out_ << ") {\n  %task = call ptr @stalium_runtime_v1_task_create_typed(ptr %runtime, ptr "
+        out_ << ") {\n  %task = call ptr @stalium_runtime_v1_task_create_relocatable(ptr %runtime, "
+                "ptr "
                 "@st_fn"
              << id << ", i64 ptrtoint (ptr getelementptr (" << frame
              << ", ptr null, i32 1) to i64), i64 " << rootCount_
              << ", i64 ptrtoint (ptr getelementptr (" << resultType
-             << ", ptr null, i32 1) to i64), i64 " << resultPaths_.size() << ")\n";
+             << ", ptr null, i32 1) to i64), " << offset_arguments(signature.result) << ")\n";
         if (!signature.params.empty()) {
             out_ << "  %checked = call ptr @st_require_pointer(ptr %task)\n"
                     "  %frame = call ptr @stalium_runtime_v1_task_frame(ptr %checked)\n"
@@ -1096,8 +1252,7 @@ end:
 
     std::string expression(Id id) {
         auto value = expression_impl(id);
-        if (module_.expressions[id].kind != ExprKind::DynamicIntArray &&
-            roots_.expressions.contains(id)) {
+        if (roots_.expressions.contains(id)) {
             publish_temporary_root(id, value);
         }
         return value;
@@ -1119,16 +1274,16 @@ end:
             return float_constant(expr.floating);
         case ExprKind::String:
             return "@.str" + std::to_string(id);
-        case ExprKind::IntArray:
-            return "@.array" + std::to_string(id);
-        case ExprKind::DynamicIntArray:
-            return dynamic_array(id, expr);
+        case ExprKind::ArrayLiteral:
+            return array_literal(id, expr);
         case ExprKind::Null:
-            return "null";
+            return "zeroinitializer";
         case ExprKind::Empty:
             return {};
         case ExprKind::UnwrapNullable:
         case ExprKind::LiftNullable:
+        case ExprKind::UpcastReference:
+        case ExprKind::ConvertFunction:
         case ExprKind::ConvertDistinct:
             return expression(expr.operands.front());
         case ExprKind::Coalesce:
@@ -1140,15 +1295,26 @@ end:
             return field(expr);
         case ExprKind::ConstructClass:
             return construct_class(expr);
+        case ExprKind::InitializeClass:
+            initialize_class(expr);
+            return {};
         case ExprKind::MethodCall:
-            throw std::logic_error("unresolved method call");
+            return call(expr, id);
         case ExprKind::Conditional:
             return conditional(expr);
         case ExprKind::TypeTest: {
             const auto operand = expression(expr.operands.front());
-            if (expr.text == "present") {
+            if (expr.text == "runtime-type") {
                 const auto result = temporary();
-                out_ << "  " << result << " = icmp ne ptr " << operand << ", null\n";
+                out_ << "  " << result << " = call i1 @st_is" << *hir::nominal_id(*expr.typeOperand)
+                     << "(ptr " << operand << ")\n";
+                return result;
+            }
+            if (expr.text == "present") {
+                const auto type = module_.expressions[expr.operands.front()].type;
+                const auto pointer = nullable_discriminator(type, operand);
+                const auto result = temporary();
+                out_ << "  " << result << " = icmp ne ptr " << pointer << ", null\n";
                 return result;
             }
             return expr.integer == 0 ? "false" : "true";
@@ -1165,14 +1331,15 @@ end:
             return variant_member(expr);
         case ExprKind::PropagateResult:
             return propagate_result(expr);
-        case ExprKind::StringIntMap:
-        case ExprKind::StringSet:
-            return collection_literal(expr);
+        case ExprKind::MapLiteral:
+        case ExprKind::SetLiteral:
+            return table_literal(id, expr);
         case ExprKind::MapLookup: {
             const auto found = map_lookup(expr);
             const auto address = checked_pointer(found);
             const auto result = temporary();
-            out_ << "  " << result << " = load i64, ptr " << address << '\n';
+            out_ << "  " << result << " = load " << llvm_type(expr.type) << ", ptr " << address
+                 << '\n';
             return result;
         }
         case ExprKind::Contains:
@@ -1184,17 +1351,31 @@ end:
             return length(type, collection);
         }
         case ExprKind::Index: {
-            const auto base = expression(expr.operands[0]);
+            auto base = expression(expr.operands[0]);
             const auto index = expression(expr.operands[1]);
+            base = reload_expression(expr.operands[0], std::move(base));
+            const auto address = array_address(expr.type, base, index);
             const auto result = temporary();
-            out_ << "  " << result << " = call i64 @st_array_index(ptr " << base << ", i64 "
-                 << index << ")\n";
+            out_ << "  " << result << " = load " << llvm_type(expr.type) << ", ptr " << address
+                 << '\n';
             return result;
         }
+        case ExprKind::AssignIndex:
+            assign_index(expr);
+            return {};
         case ExprKind::Load: {
-            const auto result = temporary();
+            auto result = temporary();
             out_ << "  " << result << " = load " << llvm_type(expr.type) << ", ptr %local"
                  << expr.target << '\n';
+            if (const auto found = roots_.locals.find(expr.target); found != roots_.locals.end()) {
+                for (Id leaf = 0; leaf < found->second.size(); ++leaf) {
+                    const auto &path = found->second[leaf];
+                    if (!path.empty()) {
+                        result = reload_root(expr.type, std::move(result), path,
+                                             local_root(expr.target, leaf, path));
+                    }
+                }
+            }
             return result;
         }
         case ExprKind::Unary: {
@@ -1221,13 +1402,12 @@ end:
         case ExprKind::ForeignCall:
             return call(expr);
         case ExprKind::Lambda:
-            throw std::logic_error("lambda expressions require a native layout");
         case ExprKind::FunctionReference:
-            return (module_.functions[expr.target].signature.asynchronous ? "@st_task_create"
-                                                                          : "@st_fn") +
-                   std::to_string(expr.target);
+            return make_callable(expr);
         case ExprKind::IndirectCall:
             return call(expr);
+        case ExprKind::Concurrency:
+            return concurrency(expr);
         case ExprKind::Await:
             return suspend_await(id);
         case ExprKind::Print:
@@ -1243,64 +1423,132 @@ end:
         return result;
     }
 
-    std::string collection_literal(const hir::Expr &expr) {
-        const bool map = expr.kind == ExprKind::StringIntMap;
+    std::string offset_arguments(Type type) const {
+        const auto count = mir::managed_paths(module_, type).size();
+        return "ptr " + (count == 0 ? "null" : collection_offsets(type)) + ", i64 " +
+               std::to_string(count);
+    }
+
+    std::string save_stack() {
+        const auto stack = temporary();
+        out_ << "  " << stack << " = call ptr @llvm.stacksave.p0()\n";
+        return stack;
+    }
+
+    std::string address_of(Id operand, const std::string &value) {
+        const auto address = temporary();
+        const auto layout = llvm_type(module_.expressions[operand].type);
+        out_ << "  " << address << " = alloca " << layout << '\n'
+             << "  store " << layout << ' ' << value << ", ptr " << address << '\n';
+        return address;
+    }
+
+    void table_put(std::string_view table, Id keyId, const std::string &key,
+                   std::optional<Id> valueId, const std::string &value) {
+        const auto stack = save_stack();
+        const auto keyAddress = address_of(keyId, key);
+        const auto valueAddress = valueId ? address_of(*valueId, value) : "null";
+        const auto inserted = temporary();
+        out_ << "  " << inserted << " = call i32 @stalium_runtime_v1_table_put(ptr %runtime, ptr "
+             << table << ", ptr " << keyAddress << ", ptr " << valueAddress << ")\n"
+             << "  call void @llvm.stackrestore.p0(ptr " << stack << ")\n"
+             << "  call void @st_require_success(i32 " << inserted << ")\n";
+    }
+
+    std::string table_literal(Id id, const hir::Expr &expr) {
+        const bool map = expr.kind == ExprKind::MapLiteral;
+        const auto keyType =
+            collection_argument(expr.type, map ? StructuralKind::Map : StructuralKind::Set).value();
+        const auto valueType = collection_argument(expr.type, StructuralKind::Map, 1);
         const auto created = temporary();
-        out_ << "  " << created << " = call ptr @stalium_runtime_v1_" << (map ? "map" : "set")
-             << "_create(ptr %runtime)\n";
-        const auto result = checked_pointer(created);
+        allocation_stack_map();
+        out_ << "  " << created << " = call ptr @stalium_runtime_v1_gc_table(ptr %runtime, i64 "
+             << storage_size(keyType) << ", i64 " << (valueType ? storage_size(*valueType) : "0")
+             << ", " << (valueType ? offset_arguments(*valueType) : "ptr null, i64 0") << ", ptr "
+             << table_equality_symbol(keyType) << ")\n";
+        auto result = checked_pointer(created);
+        publish_temporary_root(id, result);
         for (Id index = 0; index < expr.operands.size(); ++index) {
-            const auto key = expression(expr.operands[index]);
-            const auto value = map ? expression(expr.operands[++index]) : std::string{};
-            const auto inserted = temporary();
-            out_ << "  " << inserted << " = call i32 @stalium_runtime_v1_"
-                 << (map ? "map_put" : "set_add") << "(ptr " << result << ", ptr " << key;
-            if (map) {
-                out_ << ", i64 " << value;
-            }
-            out_ << ")\n  call void @st_require_success(i32 " << inserted << ")\n";
+            const auto keyId = expr.operands[index];
+            auto key = expression(keyId);
+            const auto valueId = map ? std::optional(expr.operands[++index]) : std::nullopt;
+            const auto value = valueId ? expression(*valueId) : std::string{};
+            key = reload_expression(keyId, std::move(key));
+            result = reload_expression(id, std::move(result));
+            table_put(result, keyId, key, valueId, value);
         }
         return result;
     }
 
     std::string map_lookup(const hir::Expr &expr) {
-        const auto collection = expression(expr.operands[0]);
+        auto collection = expression(expr.operands[0]);
         const auto key = expression(expr.operands[1]);
+        collection = reload_expression(expr.operands[0], std::move(collection));
+        const auto stack = save_stack();
+        const auto keyAddress = address_of(expr.operands[1], key);
         const auto address = temporary();
-        out_ << "  " << address << " = call ptr @stalium_runtime_v1_map_get(ptr " << collection
-             << ", ptr " << key << ")\n";
+        out_ << "  " << address << " = call ptr @stalium_runtime_v1_table_find(ptr " << collection
+             << ", ptr " << keyAddress << ")\n"
+             << "  call void @llvm.stackrestore.p0(ptr " << stack << ")\n";
         return address;
     }
 
     std::string contains(const hir::Expr &expr) {
-        const auto type = module_.expressions[expr.operands.front()].type;
-        if (type == Type::StringIntMap) {
-            const auto address = map_lookup(expr);
-            const auto result = temporary();
-            out_ << "  " << result << " = icmp ne ptr " << address << ", null\n";
-            return result;
-        }
-        const auto collection = expression(expr.operands[0]);
-        const auto key = expression(expr.operands[1]);
-        const auto present = temporary();
+        const auto address = map_lookup(expr);
         const auto result = temporary();
-        out_ << "  " << present << " = call i32 @stalium_runtime_v1_set_contains(ptr " << collection
-             << ", ptr " << key << ")\n  " << result << " = icmp ne i32 " << present << ", 0\n";
+        out_ << "  " << result << " = icmp ne ptr " << address << ", null\n";
         return result;
     }
 
-    std::string dynamic_array(Id id, const hir::Expr &expr) {
-        const auto result = temporary();
+    std::string array_address(Type type, const std::string &array, const std::string &index,
+                              bool checked = true) {
+        if (checked) {
+            out_ << "  call void @st_array_check(ptr " << array << ", i64 " << index << ")\n";
+        }
+        const auto address = temporary();
+        out_ << "  " << address << " = getelementptr { i64, [0 x " << llvm_type(type) << "] }, ptr "
+             << array << ", i32 0, i32 1, i64 " << index << '\n';
+        return address;
+    }
+
+    void store_array_cell(Type type, const std::string &array, const std::string &address,
+                          const std::string &value) {
+        out_ << "  store " << llvm_type(type) << ' ' << value << ", ptr " << address << '\n';
+        if (!mir::managed_paths(module_, type).empty()) {
+            out_ << "  call void @stalium_runtime_v1_gc_write_barrier(ptr %runtime, ptr " << array
+                 << ")\n";
+        }
+    }
+
+    void assign_index(const hir::Expr &expr) {
+        auto collection = expression(expr.operands[0]);
+        auto key = expression(expr.operands[1]);
+        const auto value = expression(expr.operands[2]);
+        collection = reload_expression(expr.operands[0], std::move(collection));
+        key = reload_expression(expr.operands[1], std::move(key));
+        const auto collectionType = module_.expressions[expr.operands[0]].type;
+        if (const auto element = collection_argument(collectionType, StructuralKind::Array)) {
+            const auto address = array_address(*element, collection, key);
+            store_array_cell(*element, collection, address, value);
+        } else {
+            table_put(collection, expr.operands[1], key, expr.operands[2], value);
+        }
+    }
+
+    std::string array_literal(Id id, const hir::Expr &expr) {
+        const auto element = collection_argument(expr.type, StructuralKind::Array).value();
+        const auto raw = temporary();
         allocation_stack_map();
-        out_ << "  " << result << " = call ptr @st_new_array(ptr %runtime, i64 "
-             << expr.operands.size() << ")\n";
+        out_ << "  " << raw << " = call ptr @stalium_runtime_v1_gc_array(ptr %runtime, i64 "
+             << expr.operands.size() << ", i64 " << storage_size(element) << ", "
+             << offset_arguments(element) << ")\n";
+        auto result = checked_pointer(raw);
         publish_temporary_root(id, result);
         for (Id index = 0; index < expr.operands.size(); ++index) {
             const auto value = expression(expr.operands[index]);
-            const auto address = temporary();
-            out_ << "  " << address << " = getelementptr %st.int_array, ptr " << result
-                 << ", i32 0, i32 1, i64 " << index << '\n'
-                 << "  store i64 " << value << ", ptr " << address << '\n';
+            result = reload_expression(id, std::move(result));
+            const auto address = array_address(element, result, std::to_string(index), false);
+            store_array_cell(element, result, address, value);
         }
         return result;
     }
@@ -1357,17 +1605,21 @@ end:
         case Type::IntOption:
         case Type::IntStringResult:
         case Type::IntTask:
+        case Type::TaskGroup:
+        case Type::ScopedTask:
+        case Type::NativeThread:
         case Type::Error:
             throw std::logic_error("cannot print this HIR value");
         }
     }
 
     std::string binary(const hir::Expr &expr) {
-        const auto left = expression(expr.operands[0]);
+        auto left = expression(expr.operands[0]);
         if (expr.text == "&&" || expr.text == "||") {
             return short_circuit(expr, left);
         }
         const auto right = expression(expr.operands[1]);
+        left = reload_expression(expr.operands[0], std::move(left));
         const auto type = hir::storage_type(module_.expressions[expr.operands.front()].type,
                                             module_.nominalTypes);
         if (expr.text == "==" || expr.text == "!=") {
@@ -1477,8 +1729,13 @@ end:
         }
         auto value = insert_field(expr.type, "zeroinitializer", Type::Int, tag, 0);
         auto field = enum_field(expr.type, expr.integer);
+        std::vector<std::string> operands;
         for (const auto id : expr.operands) {
-            const auto operand = expression(id);
+            operands.push_back(expression(id));
+        }
+        for (Id index = 0; index < operands.size(); ++index) {
+            const auto id = expr.operands[index];
+            const auto operand = reload_expression(id, std::move(operands[index]));
             value = insert_field(expr.type, value, module_.expressions[id].type, operand, field++);
         }
         return value;
@@ -1520,12 +1777,11 @@ end:
 
     std::string length(Type type, const std::string &collection) {
         const auto result = temporary();
-        if (type == Type::IntArray) {
+        if (collection_argument(type, StructuralKind::Array)) {
             out_ << "  " << result << " = load i64, ptr " << collection << '\n';
         } else {
-            out_ << "  " << result << " = call i64 @stalium_runtime_v1_"
-                 << (type == Type::StringIntMap ? "map" : "set") << "_length(ptr " << collection
-                 << ")\n";
+            out_ << "  " << result << " = call i64 @stalium_runtime_v1_table_length(ptr "
+                 << collection << ")\n";
         }
         return result;
     }
@@ -1600,14 +1856,23 @@ end:
         return extract_field(type, value, 1);
     }
 
+    std::string nullable_discriminator(Type type, const std::string &value) {
+        if (llvm_type(type) == "{ ptr, ptr }") {
+            return extract_field(type, value, 0);
+        }
+        return value;
+    }
+
     std::string coalesce(const hir::Expr &expr) {
         const auto left = expression(expr.operands[0]);
+        const auto pointer =
+            nullable_discriminator(module_.expressions[expr.operands[0]].type, left);
         const auto leftBlock = currentBlock_;
         const auto missing = temporary();
         const auto suffix = std::to_string(nextTemp_++);
         const auto fallbackBlock = "fallback" + suffix;
         const auto endBlock = "coalesce" + suffix;
-        out_ << "  " << missing << " = icmp eq ptr " << left << ", null\n"
+        out_ << "  " << missing << " = icmp eq ptr " << pointer << ", null\n"
              << "  br i1 " << missing << ", label %" << fallbackBlock << ", label %" << endBlock
              << '\n';
         start_block(fallbackBlock);
@@ -1616,8 +1881,8 @@ end:
         out_ << "  br label %" << endBlock << '\n';
         start_block(endBlock);
         const auto result = temporary();
-        out_ << "  " << result << " = phi ptr [" << left << ", %" << leftBlock << "], [" << fallback
-             << ", %" << fallbackExit << "]\n";
+        out_ << "  " << result << " = phi " << llvm_type(expr.type) << " [" << left << ", %"
+             << leftBlock << "], [" << fallback << ", %" << fallbackExit << "]\n";
         return result;
     }
 
@@ -1679,6 +1944,108 @@ end:
         return result;
     }
 
+    std::string concurrency(const hir::Expr &expr) {
+        using hir::ConcurrencyOp;
+        const auto operation = static_cast<ConcurrencyOp>(expr.target);
+        const auto &signature = *hir::concurrency_signature(expr.target);
+        std::vector<std::string> values;
+        for (const auto operand : expr.operands) {
+            values.push_back(expression(operand));
+        }
+        const auto emit = [&](std::string_view type, std::string_view symbol, std::string args) {
+            const auto result = temporary();
+            out_ << "  " << result << " = call " << type << " @stalium_runtime_v1_" << symbol
+                 << "(ptr %runtime" << args << ")\n";
+            return result;
+        };
+        std::string code;
+        std::string environment;
+        if (signature.callback) {
+            const auto index = *signature.callback;
+            const auto type = module_.expressions[expr.operands[index]].type;
+            code = extract_field(type, values[index], 0);
+            environment = extract_field(type, values[index], 1);
+            if (operation != ConcurrencyOp::WithGroup) {
+                const auto empty = temporary();
+                const auto status = temporary();
+                out_ << "  " << empty << " = icmp eq ptr " << environment << ", null\n"
+                     << "  " << status << " = zext i1 " << empty << " to i32\n"
+                     << "  call void @st_require_success(i32 " << status << ")\n";
+            }
+        }
+        switch (operation) {
+        case ConcurrencyOp::WithGroup: {
+            const auto stack = save_stack();
+            const auto slot = temporary();
+            out_ << "  " << slot << " = alloca i64\n";
+            allocation_stack_map();
+            const auto status = emit("i32", "with_task_group",
+                                     ", ptr " + code + ", ptr " + environment + ", ptr " + slot);
+            const auto result = temporary();
+            out_ << "  call void @st_require_success(i32 " << status << ")\n"
+                 << "  " << result << " = load i64, ptr " << slot << '\n'
+                 << "  call void @llvm.stackrestore.p0(ptr " << stack << ")\n";
+            return result;
+        }
+        case ConcurrencyOp::Spawn:
+            return checked_pointer(
+                emit("ptr", "group_spawn",
+                     ", ptr " + values[0] + ", ptr " + code + ", i64 " + values[2]));
+        case ConcurrencyOp::StartThread:
+            return checked_pointer(
+                emit("ptr", "thread_start", ", ptr " + code + ", i64 " + values[1]));
+        case ConcurrencyOp::ReadByte:
+            return checked_pointer(
+                emit("ptr", "async_read_byte", ", ptr " + values[0] + ", i64 " + values[1]));
+        case ConcurrencyOp::Sleep:
+            return checked_pointer(emit("ptr", "async_sleep", ", i64 " + values[0]));
+        case ConcurrencyOp::BlockOn: {
+            allocation_stack_map();
+            const auto address =
+                checked_pointer(emit("ptr", "task_await_typed", ", ptr " + values[0]));
+            const auto result = temporary();
+            out_ << "  " << result << " = load i64, ptr " << address << '\n';
+            return result;
+        }
+        case ConcurrencyOp::Join:
+        case ConcurrencyOp::JoinThread: {
+            const auto found =
+                operation == ConcurrencyOp::Join
+                    ? emit("ptr", "group_join", ", ptr " + values[0] + ", ptr " + values[1])
+                    : emit("ptr", "thread_join", ", ptr " + values[0]);
+            const auto fallback = temporary();
+            const auto present = temporary();
+            const auto address = temporary();
+            const auto value = temporary();
+            const auto tagged = temporary();
+            const auto result = temporary();
+            const auto stack = save_stack();
+            out_ << "  " << fallback << " = alloca i64\n"
+                 << "  store i64 0, ptr " << fallback << '\n'
+                 << "  " << present << " = icmp ne ptr " << found << ", null\n"
+                 << "  " << address << " = select i1 " << present << ", ptr " << found << ", ptr "
+                 << fallback << '\n'
+                 << "  " << value << " = load i64, ptr " << address << '\n'
+                 << "  call void @llvm.stackrestore.p0(ptr " << stack << ")\n"
+                 << "  " << tagged << " = insertvalue %st.option zeroinitializer, i1 " << present
+                 << ", 0\n"
+                 << "  " << result << " = insertvalue %st.option " << tagged << ", i64 " << value
+                 << ", 1\n";
+            return result;
+        }
+        case ConcurrencyOp::Cancel:
+        case ConcurrencyOp::IsCancelled: {
+            const auto status = operation == ConcurrencyOp::Cancel
+                                    ? emit("i32", "group_cancel", ", ptr " + values[0])
+                                    : emit("i32", "is_cancelled", "");
+            const auto result = temporary();
+            out_ << "  " << result << " = icmp ne i32 " << status << ", 0\n";
+            return result;
+        }
+        }
+        throw std::logic_error("invalid concurrency operation");
+    }
+
     std::string create_task(Id target, const std::vector<std::string> &arguments) {
         const auto allocated = temporary();
         const auto &params = module_.functions[target].signature.params;
@@ -1690,19 +2057,122 @@ end:
         return checked_pointer(allocated);
     }
 
-    std::string call(const hir::Expr &expr) {
+    static std::string capture_layout(Id target) {
+        return "%st.captures." + std::to_string(target);
+    }
+
+    void emit_callable(const hir::Expr &expr) {
+        const auto target = std::to_string(expr.target);
+        const auto &function = module_.functions[expr.target].signature;
+        const auto arity = function.params.size() - expr.operands.size();
+        const auto layout = capture_layout(expr.target);
+        std::vector<mir::RootPath> references;
+        if (!expr.operands.empty()) {
+            out_ << layout << " = type { ";
+            for (Id index = arity; index < function.params.size(); ++index) {
+                const auto type = function.params[index];
+                out_ << (index == arity ? "" : ", ") << llvm_type(type);
+                for (const auto &suffix : mir::managed_paths(module_, type)) {
+                    mir::RootPath path{index - arity};
+                    path.insert(path.end(), suffix.begin(), suffix.end());
+                    references.push_back(std::move(path));
+                }
+            }
+            out_ << " }\n@.captures" << target << " = private constant [" << references.size()
+                 << " x i64] [";
+            for (Id index = 0; index < references.size(); ++index) {
+                out_ << (index == 0 ? "" : ", ") << "i64 ptrtoint (ptr getelementptr (" << layout
+                     << ", ptr null, i32 0";
+                for (const auto field : references[index]) {
+                    out_ << ", i32 " << field;
+                }
+                out_ << ") to i64)";
+            }
+            out_ << "]\n";
+        }
+        const auto output = function.asynchronous ? "ptr" : llvm_type(function.result);
+        out_ << "define internal " << output << " @st_callable" << target
+             << "(ptr %runtime, ptr %environment";
+        for (Id index = 0; index < arity; ++index) {
+            out_ << ", " << llvm_type(function.params[index]) << " %value" << index;
+        }
+        out_ << ") {\nentry:\n";
+        for (Id index = arity; index < function.params.size(); ++index) {
+            out_ << "  %address" << index << " = getelementptr inbounds " << layout
+                 << ", ptr %environment, i32 0, i32 " << index - arity << '\n'
+                 << "  %value" << index << " = load " << llvm_type(function.params[index])
+                 << ", ptr %address" << index << '\n';
+        }
+        const bool returnsValue = output != "void";
+        out_ << (returnsValue ? "  %result = " : "  ") << "call " << output << ' '
+             << (function.asynchronous ? "@st_task_create" : "@st_fn") << target << "(ptr %runtime";
+        for (Id index = 0; index < function.params.size(); ++index) {
+            out_ << ", " << llvm_type(function.params[index]) << " %value" << index;
+        }
+        out_ << ")\n  ret " << output << (returnsValue ? " %result" : "") << "\n}\n";
+    }
+
+    std::string make_callable(const hir::Expr &expr) {
+        const auto target = std::to_string(expr.target);
+        const auto code = "@st_callable" + target;
+        if (expr.operands.empty()) {
+            return "{ ptr " + code + ", ptr null }";
+        }
+        std::vector<std::string> captures;
+        Id roots = 0;
+        for (const auto operand : expr.operands) {
+            captures.push_back(expression(operand));
+            roots += mir::managed_paths(module_, module_.expressions[operand].type).size();
+        }
+        const auto layout = capture_layout(expr.target);
+        const auto raw = temporary();
+        allocation_stack_map();
+        out_ << "  " << raw << " = call ptr @stalium_runtime_v1_gc_object(ptr %runtime, "
+             << "i64 ptrtoint (ptr getelementptr (" << layout << ", ptr null, i32 1) to i64), ptr "
+             << (roots == 0 ? "null" : "@.captures" + target) << ", i64 " << roots << ")\n";
+        const auto environment = checked_pointer(raw);
+        for (Id index = 0; index < captures.size(); ++index) {
+            const auto value = reload_expression(expr.operands[index], std::move(captures[index]));
+            const auto address = temporary();
+            out_ << "  " << address << " = getelementptr inbounds " << layout << ", ptr "
+                 << environment << ", i32 0, i32 " << index << '\n';
+            out_ << "  store " << llvm_type(module_.expressions[expr.operands[index]].type) << ' '
+                 << value << ", ptr " << address << '\n';
+        }
+        const auto result = temporary();
+        out_ << "  " << result << " = insertvalue { ptr, ptr } { ptr " << code
+             << ", ptr null }, ptr " << environment << ", 1\n";
+        return result;
+    }
+
+    std::string call(const hir::Expr &expr, std::optional<Id> dispatch = std::nullopt) {
         std::vector<std::string> values;
         for (const auto id : expr.operands) {
             values.push_back(expression(id));
         }
+        for (Id index = 0; index < values.size(); ++index) {
+            values[index] = reload_expression(expr.operands[index], std::move(values[index]));
+        }
+        std::optional<std::string> derivedClass;
+        if (expr.text == "initialize-base") {
+            const auto base = hir::nominal_id(module_.expressions[expr.operands.front()].type);
+            derivedClass = temporary();
+            out_ << "  " << *derivedClass << " = load i64, ptr " << values.front() << '\n'
+                 << "  store i64 " << *base << ", ptr " << values.front() << '\n';
+        }
         const bool indirect = expr.kind == ExprKind::IndirectCall;
-        if (!indirect && module_.functions[expr.target].signature.asynchronous) {
+        if (!dispatch && !indirect && module_.functions[expr.target].signature.asynchronous) {
             return create_task(expr.target, values);
         }
         const bool foreign = expr.kind == ExprKind::ForeignCall;
-        const auto callee = indirect  ? values.front()
-                            : foreign ? "@" + module_.functions[expr.target].signature.name
-                                      : "@st_fn" + std::to_string(expr.target);
+        const auto callableType =
+            indirect ? module_.expressions[expr.operands.front()].type : Type::Error;
+        const auto callee = dispatch   ? "@st_dispatch" + std::to_string(*dispatch)
+                            : indirect ? extract_field(callableType, values.front(), 0)
+                            : foreign  ? "@" + module_.functions[expr.target].signature.name
+                                       : "@st_fn" + std::to_string(expr.target);
+        const auto environment =
+            indirect ? extract_field(callableType, values.front(), 1) : std::string{};
         std::string result;
         out_ << "  ";
         if (expr.type != Type::Unit && expr.type != Type::Never) {
@@ -1713,6 +2183,9 @@ end:
         if (!foreign) {
             out_ << "ptr %runtime";
         }
+        if (indirect) {
+            out_ << ", ptr " << environment;
+        }
         for (Id index = indirect ? 1 : 0; index < values.size(); ++index) {
             out_ << (foreign && index == 0 ? "" : ", ")
                  << llvm_type(module_.expressions[expr.operands[index]].type) << ' '
@@ -1721,6 +2194,11 @@ end:
         out_ << ')';
         debug_.location(out_, expr.span);
         out_ << '\n';
+        if (derivedClass) {
+            const auto receiver =
+                reload_expression(expr.operands.front(), std::move(values.front()));
+            out_ << "  store i64 " << *derivedClass << ", ptr " << receiver << '\n';
+        }
         return result;
     }
 

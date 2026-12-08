@@ -13,6 +13,7 @@ struct Instance {
     Id original;
     std::vector<Type> arguments;
     std::optional<Id> supplied;
+    std::optional<std::string> dispatchMethod;
     auto operator<=>(const Instance &) const = default;
 };
 
@@ -22,12 +23,23 @@ class Specializer {
 
     std::optional<diagnostics::Diagnostic> run() {
         for (Id id = 0; id < module_.functions.size(); ++id) {
-            if (module_.functions[id].genericParameters.empty()) {
+            if (module_.functions[id].genericParameters.empty() &&
+                !module_.functions[id].defaultArgumentsOnly) {
                 register_instance({id, {}});
             }
         }
-        for (Id id = 0; id < jobs_.size() && !diagnostic_; ++id) {
-            materialize(id);
+        Id next = 0;
+        while (!diagnostic_) {
+            while (next < jobs_.size() && !diagnostic_) {
+                materialize(next++);
+            }
+            if (diagnostic_) {
+                break;
+            }
+            resolve_dispatch();
+            if (next == jobs_.size()) {
+                break;
+            }
         }
         if (!diagnostic_) {
             module_.functions = std::move(functions_);
@@ -65,13 +77,117 @@ class Specializer {
         return entry->second;
     }
 
+    void normalize_reference_bases() {
+        const auto count = module_.nominalTypes.size();
+        for (Id id = 0; id < count; ++id) {
+            const auto &nominal = module_.nominalTypes[id];
+            if (!nominal.genericParameters.empty()) {
+                continue;
+            }
+            auto bases = nominal.referenceBases;
+            typeCache_.clear();
+            for (auto &base : bases) {
+                base = substitute(base);
+            }
+            module_.nominalTypes[id].referenceBases = std::move(bases);
+        }
+    }
+
+    void resolve_dispatch() {
+        normalize_reference_bases();
+        const auto count = module_.nominalTypes.size();
+        for (auto &expr : expressions_) {
+            if (expr.kind != ExprKind::MethodCall) {
+                continue;
+            }
+            const auto receiver = expressions_.at(expr.operands.front()).type;
+            const bool interfaceCall = is_native_interface(receiver, module_.nominalTypes);
+            for (Id id = 0; id < count; ++id) {
+                const auto candidate = nominal_type(id);
+                if (!is_native_class(candidate, module_.nominalTypes) ||
+                    !is_reference_upcast(candidate, receiver, module_.nominalTypes) ||
+                    std::ranges::any_of(expr.dispatchTargets, [&](const auto &target) {
+                        return target.receiver == candidate;
+                    })) {
+                    continue;
+                }
+                const auto implementations = module_.nominalTypes[id].implementations;
+                std::optional<Instance> selected;
+                for (const auto &method : implementations) {
+                    if (method.name != expr.text ||
+                        (expr.interfaceSlot &&
+                         std::ranges::find(method.interfaceSlots, *expr.interfaceSlot) ==
+                             method.interfaceSlots.end()) ||
+                        method.methodParameters.size() != expr.typeArguments.size() ||
+                        method.parameters.size() != expr.dispatchParameters.size()) {
+                        continue;
+                    }
+                    typeCache_.clear();
+                    for (Id index = 0; index < method.methodParameters.size(); ++index) {
+                        typeCache_.emplace(method.methodParameters[index],
+                                           expr.typeArguments[index]);
+                    }
+                    bool exact = true;
+                    if (!std::ranges::equal(method.parameters, expr.dispatchParameters,
+                                            [&](Type pattern, Type expected) {
+                                                const auto parameter = substitute(pattern);
+                                                exact &= parameter == expected;
+                                                return parameter == expected ||
+                                                       (interfaceCall &&
+                                                        is_reference_upcast(expected, parameter,
+                                                                            module_.nominalTypes));
+                                            })) {
+                        continue;
+                    }
+                    const auto result = substitute(method.result);
+                    const auto expected = method.asynchronous
+                                              ? task_payload(expr.type, module_.types)
+                                              : std::optional(expr.type);
+                    if (!expected ||
+                        !is_reference_upcast(result, *expected, module_.nominalTypes)) {
+                        continue;
+                    }
+                    exact &= result == *expected;
+                    if (selected && !exact) {
+                        continue;
+                    }
+                    std::vector<Type> arguments;
+                    for (const auto argument : method.ownerArguments) {
+                        arguments.push_back(substitute(argument));
+                    }
+                    arguments.insert(arguments.end(), expr.typeArguments.begin(),
+                                     expr.typeArguments.end());
+                    selected = Instance{method.function, std::move(arguments)};
+                    if (exact) {
+                        break;
+                    }
+                }
+                if (selected) {
+                    const auto &callee = module_.functions.at(selected->original);
+                    if (!ids_.contains(*selected) && ++instanceCounts_[selected->original] > 256) {
+                        diagnostic_ = diagnostics::Diagnostic{
+                            diagnostics::Severity::Error,
+                            "generic specialization limit exceeded for '" + callee.name + "'",
+                            expr.span, expr.source};
+                        return;
+                    }
+                    expr.dispatchTargets.push_back(
+                        {candidate, register_instance(std::move(*selected))});
+                }
+            }
+        }
+    }
+
     Type normalize_class(Type type, const TypeShape &shape) {
         if (shape.kind != StructuralKind::NominalInstance) {
             return type;
         }
         const auto &declaration = module_.nominalTypes.at(shape.declaration);
-        if (declaration.kind != ast::NominalKind::Class || !declaration.nativeFields ||
-            declaration.genericParameters.empty()) {
+        if ((declaration.kind != ast::NominalKind::Class || !declaration.nativeFields) &&
+            declaration.kind != ast::NominalKind::Interface) {
+            return type;
+        }
+        if (declaration.genericParameters.empty()) {
             return type;
         }
         if (const auto found = classInstances_.find(type); found != classInstances_.end()) {
@@ -81,23 +197,39 @@ class Specializer {
             return type;
         }
         auto prototype = declaration;
-        auto &fields = *prototype.nativeFields;
         auto outerBindings = std::exchange(typeCache_, {});
         for (Id index = 0; index < prototype.genericParameters.size(); ++index) {
             typeCache_.emplace(prototype.genericParameters[index], shape.arguments[index]);
         }
-        for (auto &field : fields) {
-            field.type = substitute(field.type);
-            materialize_enum_layouts(field.type);
+        if (prototype.nativeFields) {
+            for (auto &field : *prototype.nativeFields) {
+                field.type = substitute(field.type);
+                materialize_enum_layouts(field.type);
+            }
+        }
+        for (auto &base : prototype.referenceBases) {
+            base = substitute(base);
+        }
+        for (auto &method : prototype.implementations) {
+            for (auto &parameter : method.parameters) {
+                parameter = substitute(parameter);
+            }
+            for (auto &argument : method.ownerArguments) {
+                argument = substitute(argument);
+            }
+            method.result = substitute(method.result);
         }
         typeCache_ = std::move(outerBindings);
         activeClasses_.erase(type);
-        if (!std::ranges::all_of(fields, [&](const auto &field) {
+        if (prototype.nativeFields &&
+            !std::ranges::all_of(*prototype.nativeFields, [&](const auto &field) {
                 return is_native_class_field(field.type, module_.types, module_.nominalTypes);
             })) {
             return type;
         }
         prototype.name = describe(shape);
+        prototype.genericDeclaration = shape.declaration;
+        prototype.instanceArguments = shape.arguments;
         prototype.genericParameters.clear();
         const auto concrete = nominal_type(module_.nominalTypes.size());
         module_.nominalTypes.push_back(std::move(prototype));
@@ -186,6 +318,12 @@ class Specializer {
         if (structural && structural->shape.kind == StructuralKind::NominalInstance) {
             materialize_enum_instance(type, structural->shape);
         }
+        if (structural && (is_collection(type, module_.types) ||
+                           structural->shape.kind == StructuralKind::Nullable)) {
+            for (const auto argument : structural->shape.arguments) {
+                materialize_enum_layouts(argument);
+            }
+        }
         for (const auto &item : enum_cases(type, module_.types, module_.nominalTypes)) {
             for (const auto payload : item.payload) {
                 materialize_enum_layouts(payload);
@@ -265,11 +403,22 @@ class Specializer {
             operand = copy_expression(operand);
         }
         expr.type = substitute(expr.type);
-        if (expr.kind == ExprKind::ConstructClass) {
-            expr.target = nominal_id(expr.type).value_or(expr.target);
+        if (expr.kind == ExprKind::ConstructClass || expr.kind == ExprKind::InitializeClass) {
+            const auto type = expr.kind == ExprKind::ConstructClass
+                                  ? expr.type
+                                  : expressions_.at(expr.operands.front()).type;
+            expr.target = nominal_id(type).value_or(expr.target);
+        }
+        if (expr.kind == ExprKind::MethodCall) {
+            for (auto &parameter : expr.dispatchParameters) {
+                parameter = substitute(parameter);
+            }
+            for (auto &argument : expr.typeArguments) {
+                argument = substitute(argument);
+            }
         }
         if (expr.kind == ExprKind::Call || expr.kind == ExprKind::ForeignCall ||
-            expr.kind == ExprKind::FunctionReference) {
+            expr.kind == ExprKind::FunctionReference || expr.kind == ExprKind::Lambda) {
             for (auto &argument : expr.typeArguments) {
                 argument = substitute(argument);
             }
@@ -277,6 +426,10 @@ class Specializer {
             Instance instance{expr.target, std::move(expr.typeArguments)};
             if (expr.kind == ExprKind::Call && expr.operands.size() < callee.params.size()) {
                 instance.supplied = expr.operands.size();
+            }
+            if (expr.dispatchDefault) {
+                instance.dispatchMethod = expr.text;
+                expr.dispatchDefault = false;
             }
             const auto found = ids_.find(instance);
             if (found != ids_.end()) {
@@ -301,10 +454,12 @@ class Specializer {
             expr.typeOperand = substitute(*expr.typeOperand);
             const auto operand = expressions_.at(expr.operands.front()).type;
             expr.integer = operand == *expr.typeOperand ? 1 : 0;
-            expr.text = native_nullable_payload(operand, module_.types, module_.nominalTypes) ==
-                                expr.typeOperand
-                            ? "present"
-                            : "";
+            if (expr.text != "runtime-type") {
+                expr.text = native_nullable_payload(operand, module_.types, module_.nominalTypes) ==
+                                    expr.typeOperand
+                                ? "present"
+                                : "";
+            }
         }
         const auto next = append(std::move(expr));
         copies_.emplace(id, next);
@@ -325,6 +480,8 @@ class Specializer {
             copy_statements(statement.alternative);
             for (auto &arm : statement.arms) {
                 copy_optional(arm.condition);
+                copy_optional(arm.guard);
+                copy_statements(arm.bindings);
                 copy_statements(arm.body);
             }
         }
@@ -358,8 +515,21 @@ class Specializer {
         Expr call{.kind = ExprKind::Call,
                   .type = function.result,
                   .span = function.span,
-                  .target = register_instance({instance.original, instance.arguments}),
                   .source = function.source};
+        if (instance.dispatchMethod) {
+            call.kind = ExprKind::MethodCall;
+            call.text = *instance.dispatchMethod;
+            call.integer = 1;
+            call.interfaceSlot = function.interfaceSlot;
+            call.dispatchParameters.assign(function.locals.begin() + 1, function.locals.end());
+            const auto originalReceiver = module_.functions[instance.original].params.front();
+            const auto *shape = module_.types.find(originalReceiver);
+            const auto ownerArgumentCount = shape ? shape->shape.arguments.size() : 0;
+            const auto methodArguments = std::span(instance.arguments).subspan(ownerArgumentCount);
+            call.typeArguments.assign(methodArguments.begin(), methodArguments.end());
+        } else {
+            call.target = register_instance({instance.original, instance.arguments});
+        }
         for (Id index = 0; index < function.locals.size(); ++index) {
             call.operands.push_back(append({.kind = ExprKind::Load,
                                             .type = function.locals[index],
@@ -411,6 +581,7 @@ class Specializer {
         }
         function.defaultArguments.clear();
         function.requiredParameters.reset();
+        function.defaultArgumentsOnly = false;
         functions_.push_back(std::move(function));
     }
 

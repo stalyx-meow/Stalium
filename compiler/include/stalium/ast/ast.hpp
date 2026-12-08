@@ -112,6 +112,7 @@ struct Stmt {
 struct MatchArm {
     ExprId pattern;
     SourceSpan span;
+    std::optional<ExprId> guard;
     std::vector<Stmt> body;
 };
 

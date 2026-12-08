@@ -3,7 +3,8 @@ project(Stalium VERSION 0.1.0 LANGUAGES CXX)
 
 option(STALIUM_BUILD_TESTS "Build Stalium tests" ON)
 option(STALIUM_PIN_TEST_DEPENDENCIES "Use the pinned GoogleTest release" OFF)
-option(STALIUM_REQUIRE_NATIVE "Require POSIX native build and run support" OFF)
+option(STALIUM_REQUIRE_NATIVE "Require native build and run support" OFF)
+option(STALIUM_PORTABLE_TOOLCHAIN "Find external native build tools on PATH at runtime" OFF)
 option(STALIUM_ENABLE_LLVM "Use LLVM 21.1 SDK for native object emission" OFF)
 option(STALIUM_ENABLE_CLANG_TIDY "Enable clang-tidy when available" OFF)
 
@@ -13,14 +14,27 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-
-if(UNIX)
-  find_program(STALIUM_NATIVE_CLANG NAMES clang)
+if(MSVC)
+  add_compile_options(/utf-8)
 endif()
 
-if(STALIUM_REQUIRE_NATIVE AND NOT (UNIX AND STALIUM_NATIVE_CLANG))
-  message(FATAL_ERROR "This configuration requires POSIX native build and run with clang.")
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+set(STALIUM_NATIVE_AVAILABLE OFF)
+if(WIN32 AND MSVC AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64" AND CMAKE_LINKER)
+  find_program(STALIUM_NATIVE_CLANG NAMES clang HINTS "$ENV{ProgramFiles}/LLVM/bin")
+  if(STALIUM_NATIVE_CLANG)
+    set(STALIUM_NATIVE_AVAILABLE ON)
+  endif()
+elseif(UNIX)
+  find_program(STALIUM_NATIVE_CLANG NAMES clang)
+  if(STALIUM_NATIVE_CLANG)
+    set(STALIUM_NATIVE_AVAILABLE ON)
+  endif()
+endif()
+
+if(STALIUM_REQUIRE_NATIVE AND NOT STALIUM_NATIVE_AVAILABLE)
+  message(FATAL_ERROR "Native build and run require clang on POSIX or clang and an MSVC x64 toolchain on Windows.")
 endif()
 
 if(STALIUM_ENABLE_LLVM)

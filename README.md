@@ -6,11 +6,13 @@
 
 Stalium is a statically and strongly typed general-purpose language for systems software and applications. Write source in `.stl` files and use `staliumc` to check, compile, and run it. The current language baseline is **0.1.0**. The compiler and runtime are written in C++20, and the native backend uses LLVM.
 
-**Platforms**　macOS ARM64 and Linux x86-64 support native build and execution. Windows x64 supports lexing, parsing, type checking, and inspection of HIR, MIR, and LLVM IR. [Release verification](PROGRESS.md) · [Compatibility policy](docs/COMPATIBILITY.md)
+**Platforms**　macOS ARM64, Linux x86-64, and Windows x64 support native build and execution. Windows builds use LLVM Clang and the MSVC x64 toolchain. [Release verification](PROGRESS.md) · [Compatibility policy](docs/COMPATIBILITY.md)
 
 ### Download Stalium
 
 Download the **0.1.0 preview** for your platform. Each ZIP contains `staliumc`, its matching runtime library, and a sample program. [Release notes and SHA-256 checksums](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1)
+
+Build the current source to try native collections, dynamic dispatch, closures, pattern matching, moving GC, and native concurrency.
 
 | Platform | Download | Native build tools |
 | --- | --- | --- |
@@ -55,15 +57,26 @@ build/release/compiler/staliumc check main.stl
 build/release/compiler/staliumc run main.stl
 ```
 
+On Windows x64, use an **x64 Native Tools Command Prompt for VS 2022** with
+the C++ build tools, Windows SDK and LLVM Clang installed. Run these commands
+from the repository root to build the compiler and run the sample.
+
+```bat
+cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON
+cmake --build --preset release
+build\release\compiler\staliumc.exe build main.stl
+main.exe
+```
+
 ### Implemented
 
 | Area | Available today |
 | --- | --- |
-| Types and control flow | Primitive types, local inference, `const`, `use` and `use distinct`, nullable references, overloads, default arguments, conditionals, loops, and exhaustive matching |
-| Generics and objects | Generic functions, methods, eligible native generic classes, and payload enums. Classes support construction, field reads and writes, and concrete method calls. The front end checks interface bounds, variance, and associated types |
-| Collections and results | Native reads for `Array<Int>`, `Map<String, Int>`, and `Set<String>`, plus `Option<T>`, `Result<T, E>`, and `?` propagation for payloads with supported layouts |
+| Types and control flow | Primitive types, local inference, `const`, `use` and `use distinct`, nullable references, overloads, default arguments, conditionals, loops, native closures, and exhaustive nested and guarded matching |
+| Generics and objects | Generic functions, methods, eligible native generic classes, and payload enums. Classes support construction, inherited field layouts, and dynamic dispatch through class and interface references. The checker validates interface bounds, variance, and associated types |
+| Collections and results | Native `Array<T>`, `Map<K, V>`, and `Set<T>` for supported layouts, indexed Array and Map writes, and `Option<T>`, `Result<T, E>`, and `?` propagation |
 | Modules | Multi-file compilation, grouped imports, import aliases, and `public` visibility |
-| Runtime | Nonmoving generational GC with precise roots and write barriers. Lazy `Task<T>` values suspend within expressions, resume on a single-threaded executor, and cache their results |
+| Runtime | Precise generational GC with young-object copying and background old-generation marking and reclamation. Lazy tasks, structured task groups, cooperative cancellation, work-stealing workers, isolated native threads, regular-file byte reads and timers |
 | Cleanup and interop | `defer` on normal scope exit, `return`, `break`, and `continue`. Direct calls to linked C ABI functions with supported scalar signatures inside `unsafe` blocks |
 | Developer tools | `tokens`, `parse`, `check`, HIR/MIR/LLVM IR dumps, `build`, `run`, `test`, and native source line metadata |
 
@@ -71,11 +84,10 @@ build/release/compiler/staliumc run main.stl
 
 | Area | Work remaining |
 | --- | --- |
-| Types and expressions | Native layouts for general collections, native indexed Array and Map writes, inherited class layouts and dynamic dispatch, interface dispatch, native closures, and nested and guarded patterns |
-| Runtime and systems | Moving and concurrent GC, task groups, cancellation, worker scheduling, threads, and asynchronous I/O |
+| Runtime and systems | Resumable worker callbacks, transferable values beyond integers, shared-heap synchronization, and socket and descriptor readiness |
 | Errors and interop | Exception unwinding, `Result` propagation across active `defer` actions, raw pointers, and broader C ABI types |
 | Library and tools | Standard-library modules for files, time, and networking, plus a formatter, LSP, full debugger integration, package management, and incremental builds |
-| Platforms | Native Windows linking and execution, and validation on more targets |
+| Platforms | Validation on more targets |
 
 [English manual](docs/LANGUAGE_GUIDE.md) · [Roadmap](ROADMAP.md) · [Open issues](docs/OPEN_ISSUES.md)
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -11,7 +12,32 @@ namespace {
 constexpr std::uint32_t nominalBase = 1024;
 constexpr std::uint32_t structuralBase = std::uint32_t{1} << 31;
 
+constexpr std::array concurrencySignatures{
+    ConcurrencySignature{"withTaskGroup", Type::Int, 1, {}, 0, Type::TaskGroup},
+    ConcurrencySignature{
+        "spawnTask", Type::ScopedTask, 3, {Type::TaskGroup, Type::Error, Type::Int}, 1},
+    ConcurrencySignature{"joinTask", Type::IntOption, 2, {Type::TaskGroup, Type::ScopedTask}},
+    ConcurrencySignature{"cancelTasks", Type::Bool, 1, {Type::TaskGroup}},
+    ConcurrencySignature{"isCancelled", Type::Bool, 0},
+    ConcurrencySignature{"startThread", Type::NativeThread, 2, {Type::Error, Type::Int}, 0},
+    ConcurrencySignature{"joinThread", Type::IntOption, 1, {Type::NativeThread}},
+    ConcurrencySignature{"asyncReadByte", Type::IntTask, 2, {Type::String, Type::Int}},
+    ConcurrencySignature{"asyncSleep", Type::IntTask, 1, {Type::Int}},
+    ConcurrencySignature{"blockOn", Type::Int, 1, {Type::IntTask}},
+};
+
 } // namespace
+
+const ConcurrencySignature *concurrency_signature(Id operation) {
+    return operation < concurrencySignatures.size() ? &concurrencySignatures[operation] : nullptr;
+}
+
+std::optional<ConcurrencyOp> concurrency_operation(std::string_view name) {
+    const auto item = std::ranges::find(concurrencySignatures, name, &ConcurrencySignature::name);
+    return item == concurrencySignatures.end()
+               ? std::nullopt
+               : std::optional(static_cast<ConcurrencyOp>(item - concurrencySignatures.begin()));
+}
 
 std::optional<Type> native_specialization(const TypeShape &shape) {
     const auto &args = shape.arguments;
@@ -113,6 +139,59 @@ bool is_native_class(Type type, std::span<const NominalType> nominalTypes) {
            nominalTypes[*id].nativeFields.has_value();
 }
 
+bool is_native_interface(Type type, std::span<const NominalType> nominalTypes) {
+    const auto id = nominal_id(type);
+    return id && *id < nominalTypes.size() &&
+           nominalTypes[*id].kind == ast::NominalKind::Interface &&
+           nominalTypes[*id].genericParameters.empty();
+}
+
+static bool reference_upcast(Type actual, Type expected, std::span<const NominalType> nominalTypes,
+                             unsigned depth) {
+    if (depth >= 64) {
+        return false;
+    }
+    const auto target = nominal_id(expected);
+    std::vector<Type> pending{actual};
+    std::set<Type> visited;
+    while (!pending.empty()) {
+        const auto type = pending.back();
+        pending.pop_back();
+        if (type == expected) {
+            return true;
+        }
+        if (!visited.insert(type).second) {
+            continue;
+        }
+        if (const auto id = nominal_id(type); id && *id < nominalTypes.size()) {
+            const auto &nominal = nominalTypes[*id];
+            if (target && *target < nominalTypes.size() && nominal.genericDeclaration &&
+                nominal.genericDeclaration == nominalTypes[*target].genericDeclaration) {
+                const auto &want = nominalTypes[*target].instanceArguments;
+                const auto &have = nominal.instanceArguments;
+                bool valid = true;
+                for (Id index = 0; index < have.size() && valid; ++index) {
+                    valid = have[index] == want[index] ||
+                            (nominal.variance[index] == ast::Variance::Covariant &&
+                             reference_upcast(have[index], want[index], nominalTypes, depth + 1)) ||
+                            (nominal.variance[index] == ast::Variance::Contravariant &&
+                             reference_upcast(want[index], have[index], nominalTypes, depth + 1));
+                }
+                if (valid) {
+                    return true;
+                }
+            }
+            const auto &bases = nominal.referenceBases;
+            pending.insert(pending.end(), bases.begin(), bases.end());
+        }
+    }
+    return false;
+}
+
+bool is_reference_upcast(Type actual, Type expected, std::span<const NominalType> nominalTypes) {
+    return reference_upcast(actual, expected, nominalTypes, 0);
+}
+
 std::optional<Type> native_nullable_payload(Type type, const TypeTable &types,
                                             std::span<const NominalType> nominals) {
     if (const auto payload = nullable_payload(type)) {
@@ -120,9 +199,14 @@ std::optional<Type> native_nullable_payload(Type type, const TypeTable &types,
     }
     if (const auto *structural = types.find(type);
         structural && structural->shape.kind == StructuralKind::Nullable &&
-        structural->shape.arguments.size() == 1 &&
-        is_native_class(structural->shape.arguments.front(), nominals)) {
-        return structural->shape.arguments.front();
+        structural->shape.arguments.size() == 1) {
+        const auto payload = structural->shape.arguments.front();
+        const auto *shape = types.find(payload);
+        if (is_native_class(payload, nominals) || is_native_interface(payload, nominals) ||
+            is_collection(payload, types) ||
+            (shape && shape->shape.kind == StructuralKind::Function)) {
+            return payload;
+        }
     }
     return std::nullopt;
 }
@@ -131,15 +215,18 @@ bool is_managed_reference(Type type, const TypeTable &types,
                           std::span<const NominalType> nominals) {
     type = storage_type(type, nominals);
     const auto payload = native_nullable_payload(type, types, nominals).value_or(type);
-    return payload == Type::IntArray || is_native_class(payload, nominals);
+    return is_collection(payload, types) || is_native_class(payload, nominals) ||
+           is_native_interface(payload, nominals);
 }
 
 bool is_native_class_field(Type type, const TypeTable &types,
                            std::span<const NominalType> nominals) {
     type = storage_type(type, nominals);
+    const auto *shape = types.find(native_nullable_payload(type, types, nominals).value_or(type));
     return integer_width(type) != 0 || type == Type::Float32 || type == Type::Float64 ||
            type == Type::Bool || type == Type::Char || type == Type::String ||
            type == Type::NullableString || is_managed_reference(type, types, nominals) ||
+           (shape && shape->shape.kind == StructuralKind::Function) ||
            is_native_algebraic(type, types, nominals);
 }
 
@@ -219,14 +306,69 @@ bool native_algebraic(Type type, const TypeTable &types, std::span<const Nominal
 bool native_payload(Type type, const TypeTable &types, std::span<const NominalType> nominalTypes,
                     std::map<Type, bool> &layouts) {
     type = storage_type(type, nominalTypes);
+    const auto *shape =
+        types.find(native_nullable_payload(type, types, nominalTypes).value_or(type));
     // Strings point to immutable module storage and do not participate in collection.
     return integer_width(type) != 0 || type == Type::Bool || type == Type::Char ||
            type == Type::Float32 || type == Type::Float64 || type == Type::String ||
            type == Type::NullableString || is_managed_reference(type, types, nominalTypes) ||
+           (shape && shape->shape.kind == StructuralKind::Function) ||
            native_algebraic(type, types, nominalTypes, layouts);
 }
 
 } // namespace
+
+std::optional<Type> collection_argument(Type type, const TypeTable &types, StructuralKind kind,
+                                        Id index) {
+    if (kind == StructuralKind::Array && type == Type::IntArray && index == 0) {
+        return Type::Int;
+    }
+    if (kind == StructuralKind::Map && type == Type::StringIntMap && index < 2) {
+        return index == 0 ? Type::String : Type::Int;
+    }
+    if (kind == StructuralKind::Set && type == Type::StringSet && index == 0) {
+        return Type::String;
+    }
+    return argument(type, types, kind, index);
+}
+
+bool is_collection(Type type, const TypeTable &types) {
+    if (type == Type::IntArray || type == Type::StringIntMap || type == Type::StringSet) {
+        return true;
+    }
+    const auto *entry = types.find(type);
+    return entry &&
+           (entry->shape.kind == StructuralKind::Array ||
+            entry->shape.kind == StructuralKind::Map || entry->shape.kind == StructuralKind::Set);
+}
+
+bool is_native_collection_key(Type type, const TypeTable &types,
+                              std::span<const NominalType> nominals) {
+    std::map<Type, bool> visited;
+    const auto visit = [&](const auto &self, Type key) -> bool {
+        key = storage_type(key, nominals);
+        if (integer_width(key) || key == Type::Bool || key == Type::Char || key == Type::Float32 ||
+            key == Type::Float64 || key == Type::String || key == Type::NullableString) {
+            return true;
+        }
+        const auto [entry, inserted] = visited.try_emplace(key, false);
+        if (!inserted) {
+            return entry->second;
+        }
+        const auto equatable = [&](Type payload) { return self(self, payload); };
+        if (const auto option = option_payload(key, types)) {
+            entry->second = equatable(*option);
+        } else if (const auto result = result_value(key, types)) {
+            entry->second = equatable(*result) && equatable(*result_error(key, types));
+        } else if (const auto cases = enum_cases(key, types, nominals); !cases.empty()) {
+            entry->second = std::ranges::all_of(cases, [&](const EnumCase &item) {
+                return std::ranges::all_of(item.payload, equatable);
+            });
+        }
+        return entry->second;
+    };
+    return visit(visit, type);
+}
 
 std::optional<Type> task_payload(Type type, const TypeTable &types) {
     if (type == Type::IntTask) {
@@ -284,8 +426,9 @@ std::optional<Type> parse_type(std::string_view name) {
     if (name == "Int" || name == "Int64") {
         return Type::Int;
     }
-    for (const auto type : {Type::Int8, Type::Int16, Type::Int32, Type::UInt8, Type::UInt16,
-                            Type::UInt32, Type::UInt64}) {
+    for (const auto type :
+         {Type::Int8, Type::Int16, Type::Int32, Type::UInt8, Type::UInt16, Type::UInt32,
+          Type::UInt64, Type::TaskGroup, Type::ScopedTask, Type::NativeThread}) {
         if (name == type_name(type)) {
             return type;
         }
@@ -360,6 +503,12 @@ std::string_view type_name(Type type) {
         return "Option<Int>";
     case Type::IntTask:
         return "Task<Int>";
+    case Type::TaskGroup:
+        return "TaskGroup";
+    case Type::ScopedTask:
+        return "ScopedTask";
+    case Type::NativeThread:
+        return "NativeThread";
     case Type::IntStringResult:
         return "Result<Int, String>";
     case Type::Unit:

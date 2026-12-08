@@ -25,6 +25,7 @@ struct Local {
     Id id;
     Type type;
     bool constant;
+    std::optional<Type> referenceView;
 };
 
 struct Alias {
@@ -65,6 +66,7 @@ struct EffectiveMethod {
     std::vector<Id> defaults;
     bool interfaceMethod{};
     bool classImplementation{};
+    std::vector<Id> interfaceSlots;
 };
 
 enum class InheritanceState { Pending, Active, Complete, Invalid };
@@ -157,6 +159,7 @@ class Analyzer {
             }
         }
         prepare_native_classes();
+        prepare_method_implementations();
         analyze_nominal_bodies();
         id = 0;
         for (currentUnit_ = 0; currentUnit_ < units_.size(); ++currentUnit_) {
@@ -166,6 +169,15 @@ class Analyzer {
         }
         for (const auto &use : pendingBounds_) {
             validate_bounds(use);
+        }
+        const auto firstLambda = result_.module.functions.size();
+        for (auto &expression : result_.module.expressions) {
+            if (expression.kind == ExprKind::Lambda && expression.type != Type::Error) {
+                expression.target += firstLambda;
+            }
+        }
+        for (auto &lambda : lambdaFunctions_) {
+            result_.module.functions.push_back(std::move(lambda));
         }
         return std::move(result_);
     }
@@ -225,7 +237,8 @@ class Analyzer {
         for (const auto &source : input().functions) {
             check_visibility(source.modifiers, source.name.span);
             const auto id = functionCount_++;
-            if (source.name.text == "println" || is_variant_constructor(source.name.text)) {
+            if (source.name.text == "println" || is_variant_constructor(source.name.text) ||
+                concurrency_operation(source.name.text)) {
                 report(source.name.span, "reserved function name '" + source.name.text + "'");
             }
             scope.functions[source.name.text].push_back({&source, id});
@@ -356,6 +369,9 @@ class Analyzer {
                     nominalGenericParameters_[id] = declare_parameters(declaration.generics);
                     result_.module.nominalTypes[id].genericParameters =
                         nominalGenericParameters_[id];
+                    for (const auto &parameter : declaration.generics) {
+                        result_.module.nominalTypes[id].variance.push_back(parameter.variance);
+                    }
                 }
             }
         }
@@ -1034,6 +1050,15 @@ class Analyzer {
                     continue;
                 }
                 prior->interfaceMethod |= method.interfaceMethod;
+                for (const auto slot : method.interfaceSlots) {
+                    if (std::ranges::find(prior->interfaceSlots, slot) ==
+                        prior->interfaceSlots.end()) {
+                        prior->interfaceSlots.push_back(slot);
+                    }
+                }
+                if (method.classImplementation && !prior->classImplementation) {
+                    prior->signature = method.signature;
+                }
                 prior->classImplementation |= method.classImplementation;
                 for (const auto provider : method.defaults) {
                     if (std::ranges::find(prior->defaults, provider) == prior->defaults.end()) {
@@ -1055,7 +1080,7 @@ class Analyzer {
                 report_at(source, method.source->name.span, "interface method must be public");
                 continue;
             }
-            if (hidden) {
+            if (has_modifier(method.source->modifiers, "private")) {
                 continue;
             }
             EffectiveMethod effective{
@@ -1063,6 +1088,14 @@ class Analyzer {
                 .interfaceMethod =
                     interface || (prior != contract.effective.end() && prior->interfaceMethod),
                 .classImplementation = !interface};
+            if (prior != contract.effective.end()) {
+                effective.interfaceSlots = prior->interfaceSlots;
+            }
+            if (interface && !method.staticMethod) {
+                const auto slot =
+                    interfaceSlots_.try_emplace(method.source, interfaceSlots_.size());
+                effective.interfaceSlots.push_back(slot.first->second);
+            }
             if (interface && method.source->hasBody) {
                 effective.defaults.push_back(id);
             }
@@ -1313,6 +1346,7 @@ class Analyzer {
         if (scope.functions.contains(name.text) || scope.aliases.contains(name.text) ||
             scope.nominals.contains(name.text) || is_builtin_type_name(name.text) ||
             name.text == "println" || is_variant_constructor(name.text) ||
+            concurrency_operation(name.text) ||
             !scope.imports
                  .try_emplace(name.text, ImportBinding{unit, member ? std::optional(member->text)
                                                                     : std::nullopt})
@@ -1658,14 +1692,15 @@ class Analyzer {
     }
 
     void analyze_function_body(const ast::Function &source, Function &function,
-                               std::optional<Type> receiver = std::nullopt) {
+                               std::optional<Type> receiver = std::nullopt,
+                               bool initializing = false) {
         activeReturnType_ = function.result;
         activeAsync_ = function.asynchronous;
         scopes_.emplace_back();
         if (receiver) {
-            bind(function, {"this", source.name.span}, *receiver, true);
+            const auto self = bind(function, {"this", source.name.span}, *receiver, true);
             if (const auto base = class_base(*receiver)) {
-                bind(function, {"super", source.name.span}, *base, true);
+                scopes_.back().emplace("super", Local{self, *receiver, true, base});
             }
         }
         for (Id index = 0; index < source.params.size(); ++index) {
@@ -1679,12 +1714,36 @@ class Analyzer {
             }
             bind(function, parameter.name, expected, false);
         }
-        auto body = analyze_block(function, source.body);
+        const auto skip = !source.body.empty() && is_super_init(input(), source.body.front()) &&
+                          source.name.text == "init";
+        if (skip || initializing) {
+            const auto base = receiver ? class_base(*receiver) : std::nullopt;
+            const auto self = append({.kind = ExprKind::Load,
+                                      .type = receiver.value_or(Type::Error),
+                                      .span = source.name.span,
+                                      .target = 0});
+            if (skip && !base) {
+                report(source.body.front().span, "super(...) requires a base class");
+            } else if (skip) {
+                auto call = explicit_base_initialization(
+                    self, *base, input().expressions[*source.body.front().value]);
+                if (initializing) {
+                    function.body.push_back(std::move(call));
+                }
+            } else if (base) {
+                function.body.push_back(default_base_initialization(self, *base, source.name.span));
+            }
+            if (initializing) {
+                function.body.push_back(initialize_fields(self, *receiver, source.name.span));
+            }
+        }
+        auto body = analyze_block(function, std::span(source.body).subspan(skip ? 1 : 0));
         if (source.hasBody && function.result != Type::Unit && function.result != Type::Error &&
             !body.returns) {
             report(source.name.span, "function may exit without returning a value");
         }
-        function.body = std::move(body.statements);
+        function.body.insert(function.body.end(), std::make_move_iterator(body.statements.begin()),
+                             std::make_move_iterator(body.statements.end()));
         scopes_.pop_back();
     }
 
@@ -1753,7 +1812,7 @@ class Analyzer {
                                                     instance_arguments(receiver));
                 field.type = substitute(field.type, bindings);
                 if (staticAccess || !field.nativeSlot ||
-                    declaration_id(originalReceiver) != field.owner) {
+                    !result_.module.nominalTypes[*declaration_id(originalReceiver)].nativeFields) {
                     field.nativeSlot.reset();
                     require_native_support(name.span, "nominal field access");
                 }
@@ -1798,12 +1857,20 @@ class Analyzer {
             const auto expr = pending.back();
             pending.pop_back();
             const auto &node = syntax.expressions[expr];
-            if (is_this(node)) {
+            if (is_this(node) || (node.kind == ast::ExprKind::Name && node.token.text == "super")) {
                 return true;
             }
             pending.insert(pending.end(), node.operands.begin(), node.operands.end());
         }
         return false;
+    }
+
+    bool is_super_init(const ast::Module &syntax, const ast::Stmt &stmt) const {
+        if (stmt.kind != StmtKind::Expression || !stmt.value) {
+            return false;
+        }
+        const auto &expr = syntax.expressions[*stmt.value];
+        return expr.kind == ast::ExprKind::Call && expr.token.text == "super";
     }
 
     bool initializes_fields(const NominalContract &contract, Id unit) const {
@@ -1822,7 +1889,12 @@ class Analyzer {
         const auto &syntax = units_[unit].syntax.get();
         return std::ranges::all_of(contract.constructors, [&](const MethodSignature &constructor) {
             auto remaining = uninitialized;
-            for (const auto &stmt : constructor.source->body) {
+            const auto &body = constructor.source->body;
+            for (Id index = 0; index < body.size(); ++index) {
+                const auto &stmt = body[index];
+                if (index == 0 && is_super_init(syntax, stmt)) {
+                    continue;
+                }
                 if (stmt.kind != StmtKind::Assign || !stmt.target || !stmt.value ||
                     (stmt.assignmentOperator && stmt.assignmentOperator->text != "=")) {
                     return false;
@@ -1871,33 +1943,65 @@ class Analyzer {
         return valid;
     }
 
+    bool collect_native_fields(Id id, std::vector<bool> &seen) {
+        auto &nominal = result_.module.nominalTypes[id];
+        if (seen[id]) {
+            return nominal.nativeFields.has_value();
+        }
+        seen[id] = true;
+        auto &contract = nominalContracts_[id];
+        if (contract.state != InheritanceState::Complete ||
+            nominal.kind != ast::NominalKind::Class) {
+            return false;
+        }
+        std::vector<NativeClassField> fields;
+        if (const auto base = class_base(self_type(id))) {
+            const auto parent = *declaration_id(*base);
+            if (!collect_native_fields(parent, seen)) {
+                return false;
+            }
+            fields = *result_.module.nominalTypes[parent].nativeFields;
+            const auto bindings =
+                substitutions(nominalGenericParameters_[parent], instance_arguments(*base));
+            for (auto &field : fields) {
+                field.type = substitute(field.type, bindings);
+                // A base initializer writes its own segment after allocation.
+                field.hasInitializer = false;
+            }
+        }
+        if (!initializes_fields(contract, nominal.source)) {
+            return false;
+        }
+        for (const auto &field : contract.declaration->fields) {
+            if (has_modifier(field.modifiers, "static") || !field.type) {
+                return false;
+            }
+            auto &signature = contract.fields.at(field.name.text);
+            signature.nativeSlot = fields.size();
+            fields.push_back({signature.type, field.initializer.has_value()});
+        }
+        nominal.nativeFields = std::move(fields);
+        return true;
+    }
+
     void prepare_native_classes() {
         auto &nominals = result_.module.nominalTypes;
+        std::vector<bool> seen(nominals.size());
         for (Id id = 0; id < nominalContracts_.size(); ++id) {
-            const auto &contract = nominalContracts_[id];
-            if (contract.state != InheritanceState::Complete ||
-                nominals[id].kind != ast::NominalKind::Class || !contract.bases.empty()) {
-                continue;
-            }
-            std::vector<NativeClassField> fields;
-            for (const auto &field : contract.declaration->fields) {
-                if (has_modifier(field.modifiers, "static") || !field.type) {
-                    break;
-                }
-                fields.push_back(
-                    {contract.fields.at(field.name.text).type, field.initializer.has_value()});
-            }
-            if (fields.size() == contract.declaration->fields.size() &&
-                initializes_fields(contract, nominals[id].source)) {
-                nominals[id].nativeFields = std::move(fields);
-            }
+            nominals[id].referenceBases = nominalContracts_[id].baseTypes;
+            (void)collect_native_fields(id, seen);
         }
         // Removing an unsupported layout can invalidate fields in other classes.
         bool changed = false;
         do {
             changed = false;
-            for (auto &nominal : nominals) {
-                if (nominal.nativeFields &&
+            for (Id id = 0; id < nominalContracts_.size(); ++id) {
+                auto &nominal = nominals[id];
+                if (!nominal.nativeFields) {
+                    continue;
+                }
+                const auto base = class_base(self_type(id));
+                if ((base && !nominals[*declaration_id(*base)].nativeFields) ||
                     !std::ranges::all_of(*nominal.nativeFields, [&](const NativeClassField &field) {
                         std::unordered_set<Type> active;
                         return native_field_layout(field.type, nominal.genericParameters, active);
@@ -1908,19 +2012,21 @@ class Analyzer {
             }
         } while (changed);
         for (Id id = 0; id < nominalContracts_.size(); ++id) {
-            if (!nominals[id].nativeFields) {
+            const bool native = nominals[id].nativeFields.has_value();
+            if (!native && nominals[id].kind != ast::NominalKind::Interface) {
                 continue;
             }
             auto &contract = nominalContracts_[id];
-            const auto &fields = contract.declaration->fields;
-            for (Id index = 0; index < fields.size(); ++index) {
-                contract.fields.at(fields[index].name.text).nativeSlot = index;
+            if (native) {
+                fieldInitializers_.emplace(id, reserve_native_member());
             }
-            if (contract.constructors.empty()) {
+            if (native && contract.constructors.empty()) {
                 defaultConstructors_.emplace(id, reserve_native_member());
             }
             const auto reserve = [&](const MethodSignature &method, bool constructor) {
-                if (!method.source->hasBody || (constructor && method.asynchronous) ||
+                if ((!method.source->hasBody &&
+                     (!method.requiredParameters || method.staticMethod)) ||
+                    (constructor && method.asynchronous) ||
                     (constructor && !method.generics.empty())) {
                     return;
                 }
@@ -1975,8 +2081,7 @@ class Analyzer {
         return values;
     }
 
-    void emit_constructor(Id wrapper, Id nominal, std::span<const Type> params,
-                          const std::vector<Id> &initializers, SourceSpan span,
+    void emit_constructor(Id wrapper, Id nominal, std::span<const Type> params, SourceSpan span,
                           std::optional<Id> body = std::nullopt) {
         const auto type = self_type(nominal);
         auto &function = result_.module.functions.at(wrapper);
@@ -1989,15 +2094,15 @@ class Analyzer {
                     .genericParameters = nominalGenericParameters_[nominal]};
         const auto object = function.locals.size();
         function.locals.push_back(type);
-        const auto allocation = append({.kind = ExprKind::ConstructClass,
-                                        .type = type,
-                                        .span = span,
-                                        .operands = initializers,
-                                        .target = nominal});
+        const auto allocation = append(
+            {.kind = ExprKind::ConstructClass, .type = type, .span = span, .target = nominal});
         function.body.push_back(
             {.kind = StmtKind::Bind, .span = span, .value = allocation, .local = object});
         const auto load =
             append({.kind = ExprKind::Load, .type = type, .span = span, .target = object});
+        if (!body) {
+            function.body.push_back(initialize_fields(load, type, span));
+        }
         if (body) {
             std::vector<Id> arguments{load};
             for (Id index = 0; index < params.size(); ++index) {
@@ -2017,6 +2122,121 @@ class Analyzer {
         function.body.push_back({.kind = StmtKind::Return, .span = span, .value = load});
     }
 
+    Stmt call_initializer(Id receiver, Type owner, SourceSpan span, Id target,
+                          std::vector<Id> arguments = {}) {
+        const bool initializesBase = result_.module.expressions[receiver].type != owner;
+        arguments.insert(arguments.begin(), coerce_reference(receiver, owner));
+        const auto types = instance_arguments(owner);
+        const auto call = append({.kind = ExprKind::Call,
+                                  .type = Type::Unit,
+                                  .span = span,
+                                  .operands = std::move(arguments),
+                                  .text = initializesBase ? "initialize-base" : "",
+                                  .target = target,
+                                  .typeArguments = {types.begin(), types.end()}});
+        return {.kind = StmtKind::Expression, .span = span, .value = call};
+    }
+
+    Stmt initialize_fields(Id receiver, Type owner, SourceSpan span) {
+        return call_initializer(receiver, owner, span,
+                                fieldInitializers_.at(*declaration_id(owner)));
+    }
+
+    Stmt default_base_initialization(Id receiver, Type base, SourceSpan span) {
+        const auto &constructors = nominalContracts_[*declaration_id(base)].constructors;
+        if (constructors.empty()) {
+            return initialize_fields(receiver, base, span);
+        }
+        for (const auto &constructor : constructors) {
+            if (constructor.params.empty() &&
+                can_access_member(constructor.source->modifiers, constructor.owner)) {
+                if (const auto found = nativeMethods_.find(constructor.source);
+                    found != nativeMethods_.end()) {
+                    return call_initializer(receiver, base, span, found->second);
+                }
+            }
+        }
+        require_native_support(
+            span,
+            "implicit base initialization without an accessible zero-argument base constructor");
+        return {.kind = StmtKind::Block, .span = span};
+    }
+
+    Stmt explicit_base_initialization(Id receiver, Type base, const ast::Expr &source) {
+        if (std::ranges::any_of(source.operands,
+                                [&](auto value) { return references_this(input(), value); })) {
+            report(source.span, "super(...) arguments cannot use this or super");
+        }
+        const auto owner = *declaration_id(base);
+        const auto &constructors = nominalContracts_[owner].constructors;
+        if (constructors.empty() && source.operands.empty()) {
+            if (fieldInitializers_.contains(owner)) {
+                return initialize_fields(receiver, base, source.span);
+            }
+            require_native_support(source.span, "base class construction");
+            return {.kind = StmtKind::Block, .span = source.span};
+        }
+        const auto bindings =
+            substitutions(nominalGenericParameters_[owner], instance_arguments(base));
+        std::vector<Function> signatures;
+        std::vector<const ast::Function *> declarations;
+        std::vector<Id> ids;
+        for (auto constructor : constructors) {
+            if (!can_access_member(constructor.source->modifiers, constructor.owner)) {
+                continue;
+            }
+            constructor = specialize_method(std::move(constructor), bindings);
+            ids.push_back(signatures.size());
+            declarations.push_back(constructor.source);
+            signatures.push_back({.name = "super",
+                                  .result = Type::Unit,
+                                  .params = std::move(constructor.params),
+                                  .requiredParameters = constructor.requiredParameters});
+        }
+        std::vector<Id> arguments;
+        const auto selected =
+            bind_call_arguments(source, source.operands, ids, arguments, Type::Unit,
+                                [&](Id id) -> const Function & { return signatures[id]; });
+        if (selected) {
+            if (const auto native = nativeMethods_.find(declarations[selected->id]);
+                native != nativeMethods_.end()) {
+                return call_initializer(receiver, base, source.span, native->second,
+                                        std::move(arguments));
+            }
+            require_native_support(source.span, "base class construction");
+        }
+        return {.kind = StmtKind::Block, .span = source.span};
+    }
+
+    void emit_field_initializer(Id target, Id nominal, std::vector<Id> initializers,
+                                SourceSpan span) {
+        const auto type = self_type(nominal);
+        Function function{.name = result_.module.nominalTypes[nominal].name + ".fields",
+                          .result = Type::Unit,
+                          .span = span,
+                          .params = {type},
+                          .locals = {type},
+                          .source = currentUnit_,
+                          .genericParameters = nominalGenericParameters_[nominal]};
+        const auto object =
+            append({.kind = ExprKind::Load, .type = type, .span = span, .target = 0});
+        if (nominalContracts_[nominal].constructors.empty()) {
+            if (const auto base = class_base(type)) {
+                function.body.push_back(default_base_initialization(object, *base, span));
+            }
+        }
+        const auto initialization = append({.kind = ExprKind::InitializeClass,
+                                            .type = Type::Unit,
+                                            .span = span,
+                                            .operands = {object},
+                                            .target = nominal});
+        auto &store = result_.module.expressions[initialization];
+        store.operands.insert(store.operands.end(), initializers.begin(), initializers.end());
+        function.body.push_back(
+            {.kind = StmtKind::Expression, .span = span, .value = initialization});
+        result_.module.functions[target] = std::move(function);
+    }
+
     void analyze_nominal_bodies() {
         for (Id id = 0; id < nominalContracts_.size(); ++id) {
             auto &contract = nominalContracts_[id];
@@ -2024,6 +2244,7 @@ class Analyzer {
                 continue;
             }
             const auto expressions = result_.module.expressions.size();
+            const auto lambdas = lambdaFunctions_.size();
             const auto nativeDiagnostics = result_.nativeDiagnostics.size();
             currentUnit_ = result_.module.nominalTypes[id].source;
             enter_parameters(contract.declaration->generics, nominalGenericParameters_[id], false);
@@ -2036,15 +2257,19 @@ class Analyzer {
             const auto native = result_.module.nominalTypes[id].nativeFields.has_value();
             if (!native) {
                 result_.module.expressions.resize(expressions);
+                lambdaFunctions_.resize(lambdas);
                 result_.nativeDiagnostics.resize(nativeDiagnostics);
+            } else {
+                emit_field_initializer(fieldInitializers_.at(id), id, initializers,
+                                       contract.declaration->span);
             }
             if (const auto constructor = defaultConstructors_.find(id);
                 constructor != defaultConstructors_.end()) {
-                emit_constructor(constructor->second, id, {}, initializers,
-                                 contract.declaration->span);
+                emit_constructor(constructor->second, id, {}, contract.declaration->span);
             }
             const auto analyze = [&](const MethodSignature &method) {
                 const auto expressionCount = result_.module.expressions.size();
+                const auto lambdaCount = lambdaFunctions_.size();
                 const auto diagnosticCount = result_.nativeDiagnostics.size();
                 auto saved = activeTypeParameters_;
                 enter_parameters(method.source->generics, method.generics, false, true);
@@ -2056,11 +2281,18 @@ class Analyzer {
                                   .source = currentUnit_,
                                   .asynchronous = method.asynchronous,
                                   .genericParameters = method.generics,
-                                  .requiredParameters = method.requiredParameters};
+                                  .requiredParameters = method.requiredParameters,
+                                  .defaultArgumentsOnly = !method.source->hasBody};
                 const auto emitted = nativeMethods_.find(method.source);
                 const auto object = method.staticMethod ? std::nullopt : std::optional(receiver);
-                analyze_function_body(*method.source, function, object);
+                const auto wrapper = nativeConstructors_.find(method.source);
+                analyze_function_body(*method.source, function, object,
+                                      wrapper != nativeConstructors_.end());
                 if (emitted != nativeMethods_.end()) {
+                    if (const auto slot = interfaceSlots_.find(method.source);
+                        slot != interfaceSlots_.end()) {
+                        function.interfaceSlot = slot->second;
+                    }
                     const auto &outer = nominalGenericParameters_[id];
                     function.genericParameters.insert(function.genericParameters.begin(),
                                                       outer.begin(), outer.end());
@@ -2071,13 +2303,13 @@ class Analyzer {
                         }
                     }
                     result_.module.functions[emitted->second] = std::move(function);
-                    if (const auto wrapper = nativeConstructors_.find(method.source);
-                        wrapper != nativeConstructors_.end()) {
-                        emit_constructor(wrapper->second, id, method.params, initializers,
-                                         method.source->span, emitted->second);
+                    if (wrapper != nativeConstructors_.end()) {
+                        emit_constructor(wrapper->second, id, method.params, method.source->span,
+                                         emitted->second);
                     }
                 } else {
                     result_.module.expressions.resize(expressionCount);
+                    lambdaFunctions_.resize(lambdaCount);
                     result_.nativeDiagnostics.resize(diagnosticCount);
                 }
                 activeTypeParameters_ = std::move(saved);
@@ -2140,12 +2372,46 @@ class Analyzer {
         return id;
     }
 
-    std::optional<Local> find_local(const ast::Name &name) {
-        for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
-            const auto entry = scope->find(name.text);
-            if (entry != scope->end()) {
-                return entry->second;
+    struct LambdaFrame {
+        Id scope;
+        Function &function;
+        std::unordered_map<std::string, Local> captures;
+        std::vector<Id> values;
+    };
+
+    std::optional<Local> lookup_local(const ast::Name &name) {
+        for (Id scope = scopes_.size(); scope-- > 0;) {
+            const auto entry = scopes_[scope].find(name.text);
+            if (entry == scopes_[scope].end()) {
+                continue;
             }
+            auto local = entry->second;
+            for (auto &frame : lambdaFrames_) {
+                if (frame.scope <= scope) {
+                    continue;
+                }
+                if (const auto capture = frame.captures.find(name.text);
+                    capture != frame.captures.end()) {
+                    local = capture->second;
+                    continue;
+                }
+                frame.values.push_back(append({.kind = ExprKind::Load,
+                                               .type = local.type,
+                                               .span = name.span,
+                                               .target = local.id}));
+                local = {frame.function.locals.size(), local.type, true, local.referenceView};
+                frame.function.params.push_back(local.type);
+                frame.function.locals.push_back(local.type);
+                frame.captures.emplace(name.text, local);
+            }
+            return local;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<Local> find_local(const ast::Name &name) {
+        if (const auto local = lookup_local(name)) {
+            return local;
         }
         report(name.span, "unknown name '" + name.text + "'");
         return std::nullopt;
@@ -2158,7 +2424,7 @@ class Analyzer {
         return body;
     }
 
-    Body analyze_block(Function &function, const std::vector<ast::Stmt> &statements) {
+    Body analyze_block(Function &function, std::span<const ast::Stmt> statements) {
         Body body;
         for (const auto &source : statements) {
             if (source.kind == StmtKind::Defer) {
@@ -2192,8 +2458,7 @@ class Analyzer {
             if (source.kind == StmtKind::Assign && source.target &&
                 input().expressions[*source.target].kind == ast::ExprKind::Index) {
                 const auto target = analyze_expr(*source.target);
-                body.statements.push_back(
-                    analyze_target_assignment(source, target, "indexed assignment"));
+                body.statements.push_back(analyze_index_assignment(function, source, target));
                 continue;
             }
             if (source.kind == StmtKind::Assign && source.target &&
@@ -2372,6 +2637,42 @@ class Analyzer {
                 .assignmentTarget = target};
     }
 
+    Stmt analyze_index_assignment(Function &function, const ast::Stmt &source, Id target) {
+        auto location = result_.module.expressions[target];
+        const auto expected = location.type;
+        const bool compound = source.assignmentOperator && source.assignmentOperator->text != "=";
+        Stmt block{.kind = StmtKind::Block, .span = source.span};
+        if (compound) {
+            // Save the receiver and index before reading the old value or evaluating the RHS.
+            for (auto &operand : location.operands) {
+                const auto slot = function.locals.size();
+                const auto &original = result_.module.expressions[operand];
+                const auto type = original.type;
+                const auto span = original.span;
+                function.locals.push_back(type);
+                block.body.push_back(
+                    {.kind = StmtKind::Bind, .span = span, .value = operand, .local = slot});
+                operand =
+                    append({.kind = ExprKind::Load, .type = type, .span = span, .target = slot});
+            }
+        }
+        const auto value = compound
+                               ? analyze_compound_assignment(source, append(location), expected)
+                               : analyze_expr(*source.value, expected);
+        const auto &assigned = result_.module.expressions[value];
+        require_type(assigned.type, expected, assigned.span, "indexed assignment type");
+        if (assigned.type == Type::Never) {
+            require_native_support(assigned.span, "a non-returning indexed assignment");
+        }
+        location.kind = ExprKind::AssignIndex;
+        location.type = Type::Unit;
+        location.span = source.span;
+        location.operands.push_back(value);
+        const auto store = append(std::move(location));
+        block.body.push_back({.kind = StmtKind::Expression, .span = source.span, .value = store});
+        return block;
+    }
+
     static std::string_view unsupported_statement(StmtKind kind) {
         switch (kind) {
         case StmtKind::Try:
@@ -2385,10 +2686,11 @@ class Analyzer {
 
     std::vector<EnumCase> match_cases(Type type) {
         if (type_argument(type, StructuralKind::Option)) {
-            return {{"None", 0}, {"Some", 1}};
+            return {{"None", 0}, {"Some", 1, {*type_argument(type, StructuralKind::Option)}}};
         }
         if (type_argument(type, StructuralKind::Result)) {
-            return {{"Err", 0}, {"Ok", 1}};
+            return {{"Err", 0, {*type_argument(type, StructuralKind::Result, 1)}},
+                    {"Ok", 1, {*type_argument(type, StructuralKind::Result)}}};
         }
         switch (type) {
         case Type::Bool:
@@ -2411,102 +2713,269 @@ class Analyzer {
         }
     }
 
-    struct PatternBinding {
-        ast::Name name;
-        Type type;
-        ExprKind kind;
-        Id index;
+    struct CheckedPattern {
+        std::optional<std::int64_t> tag;
+        std::optional<Id> literal;
+        std::vector<CheckedPattern> payload;
     };
 
-    bool bind_pattern(const ast::Expr &pattern, Type type, ExprKind kind, Id index,
-                      std::vector<PatternBinding> &bindings) {
-        const auto &name = pattern.token;
-        if (pattern.kind != ast::ExprKind::Name || name.text == "this" || name.text == "super") {
-            report(pattern.span, "expected a payload binding name or '_'");
+    bool same_pattern_head(const CheckedPattern &left, const CheckedPattern &right) const {
+        if (left.tag || right.tag) {
+            return left.tag == right.tag;
+        }
+        if (!left.literal || !right.literal) {
             return false;
         }
-        if (name.text != "_") {
-            bindings.push_back({name, type, kind, index});
-        }
-        return true;
+        const auto &a = result_.module.expressions[*left.literal];
+        const auto &b = result_.module.expressions[*right.literal];
+        return a.kind == b.kind && a.integer == b.integer && a.floating == b.floating &&
+               a.text == b.text;
     }
 
-    std::optional<std::int64_t> match_tag(const ast::Expr &pattern, Type subject,
-                                          std::span<const EnumCase> cases,
-                                          std::vector<PatternBinding> &bindings) {
-        using Kind = ast::ExprKind;
-        if (subject == Type::Bool && pattern.kind == Kind::Boolean) {
-            return pattern.token.text == "true" ? 1 : 0;
-        }
-        const auto option = type_argument(subject, StructuralKind::Option);
-        const auto result = type_argument(subject, StructuralKind::Result);
-        if (option && pattern.kind == Kind::Null && pattern.token.text == "None") {
-            return 0;
-        }
-        if (option || result) {
-            const auto variant = std::ranges::find(cases, pattern.token.text, &EnumCase::name);
-            if (variant != cases.end() && pattern.kind == Kind::Call &&
-                pattern.operands.size() == 1) {
-                const bool error = result && variant->tag == 0;
-                const auto type = error    ? *type_argument(subject, StructuralKind::Result, 1)
-                                  : option ? *option
-                                           : *result;
-                const auto kind = error ? ExprKind::VariantError : ExprKind::VariantValue;
-                return bind_pattern(input().expressions[pattern.operands.front()], type, kind, 0,
-                                    bindings)
-                           ? std::optional(variant->tag)
-                           : std::nullopt;
-            }
-            report(pattern.span,
-                   "expected an Option or Result case with a payload binding where required");
-            return std::nullopt;
-        }
-        if (declaration_id(subject)) {
-            return enum_match_tag(pattern, subject, cases, bindings);
+    static bool wildcard_pattern(const CheckedPattern *pattern) {
+        return !pattern || (!pattern->tag && !pattern->literal);
+    }
+
+    using PatternRow = std::vector<const CheckedPattern *>;
+    using PatternMatrix = std::vector<PatternRow>;
+
+    static PatternRow specialize_row(const PatternRow &row, Id arity) {
+        PatternRow result;
+        if (wildcard_pattern(row.front())) {
+            result.resize(arity, nullptr);
         } else {
-            report(pattern.span, "expected a Boolean literal or '_' in match pattern");
+            for (const auto &argument : row.front()->payload) {
+                result.push_back(&argument);
+            }
         }
-        return std::nullopt;
+        result.insert(result.end(), row.begin() + 1, row.end());
+        return result;
     }
 
-    std::optional<std::int64_t> enum_match_tag(const ast::Expr &pattern, Type subject,
-                                               std::span<const EnumCase> cases,
-                                               std::vector<PatternBinding> &bindings) {
+    // A candidate is useful if some value matches it without matching an earlier row.
+    // Constructor specialization replaces a subject with its payload columns.
+    bool pattern_useful(const PatternMatrix &previous, const PatternRow &candidate,
+                        std::span<const Type> types) {
+        if (previous.empty()) {
+            return true;
+        }
+        if (candidate.empty()) {
+            return false;
+        }
+        const auto cases = match_cases(types.front());
+        const auto *head = candidate.front();
+        const auto has_head = [&](const CheckedPattern &pattern) {
+            return std::ranges::any_of(previous, [&](const PatternRow &row) {
+                return !wildcard_pattern(row.front()) && same_pattern_head(*row.front(), pattern);
+            });
+        };
+        const auto with_head = [&](const CheckedPattern &pattern, std::span<const Type> payload) {
+            PatternMatrix specialized;
+            for (const auto &row : previous) {
+                if (wildcard_pattern(row.front()) || same_pattern_head(*row.front(), pattern)) {
+                    specialized.push_back(specialize_row(row, payload.size()));
+                }
+            }
+            std::vector<Type> remaining(payload.begin(), payload.end());
+            remaining.insert(remaining.end(), types.begin() + 1, types.end());
+            return pattern_useful(specialized, specialize_row(candidate, payload.size()),
+                                  remaining);
+        };
+        if (!wildcard_pattern(head)) {
+            if (head->tag) {
+                const auto item = std::ranges::find(cases, *head->tag, &EnumCase::tag);
+                return with_head(*head, item->payload);
+            }
+            return with_head(*head, {});
+        }
+        if (!cases.empty() && std::ranges::all_of(cases, [&](const EnumCase &item) {
+                return has_head({.tag = item.tag});
+            })) {
+            return std::ranges::any_of(cases, [&](const EnumCase &item) {
+                return with_head({.tag = item.tag}, item.payload);
+            });
+        }
+        // An unmentioned constructor (or literal of an open type) can match only defaults.
+        PatternMatrix defaults;
+        for (const auto &row : previous) {
+            if (wildcard_pattern(row.front())) {
+                defaults.emplace_back(row.begin() + 1, row.end());
+            }
+        }
+        return pattern_useful(defaults, PatternRow(candidate.begin() + 1, candidate.end()),
+                              types.subspan(1));
+    }
+
+    void match_test(hir::MatchArm &arm, Id test) {
+        if (arm.condition) {
+            const auto span = result_.module.expressions[test].span;
+            test = append({.kind = ExprKind::Binary,
+                           .type = Type::Bool,
+                           .span = span,
+                           .operands = {*arm.condition, test},
+                           .text = "&&"});
+        }
+        arm.condition = test;
+    }
+
+    Id match_equal(Id left, Id right, SourceSpan span) {
+        return append({.kind = ExprKind::Binary,
+                       .type = Type::Bool,
+                       .span = span,
+                       .operands = {left, right},
+                       .text = "=="});
+    }
+
+    const EnumCase *match_constructor(const ast::Expr &pattern, Type type,
+                                      std::span<const EnumCase> cases,
+                                      std::span<const ast::ExprId> &arguments) {
         using Kind = ast::ExprKind;
         auto item = cases.end();
-        auto arguments = std::span(pattern.operands);
-        if (pattern.kind == Kind::Name || pattern.kind == Kind::Call) {
+        arguments = pattern.operands;
+        if (pattern.kind == Kind::Name || pattern.kind == Kind::Call ||
+            pattern.kind == Kind::Boolean || pattern.kind == Kind::Null) {
             item = std::ranges::find(cases, pattern.token.text, &EnumCase::name);
         } else if (pattern.kind == Kind::Member || pattern.kind == Kind::Invoke) {
             const bool invoked = pattern.kind == Kind::Invoke;
             const auto &member = invoked ? input().expressions[arguments.front()] : pattern;
             arguments = invoked ? arguments.subspan(1) : std::span<const ast::ExprId>{};
-            if (const auto selected = enum_case(member, true)) {
-                if (selected->type == Type::Error) {
-                    return std::nullopt;
-                }
-                if (declaration_id(selected->type) == declaration_id(subject)) {
+            const auto &qualifier = input().expressions[member.operands.front()];
+            const bool builtin =
+                qualifier.kind == Kind::Name &&
+                ((qualifier.token.text == "Option" &&
+                  type_argument(type, StructuralKind::Option)) ||
+                 (qualifier.token.text == "Result" && type_argument(type, StructuralKind::Result)));
+            if (builtin) {
+                item = std::ranges::find(cases, member.token.text, &EnumCase::name);
+            } else if (declaration_id(type)) {
+                const auto selected = enum_case(member, true);
+                if (selected && declaration_id(selected->type) == declaration_id(type)) {
                     item = std::ranges::find(cases, selected->integer, &EnumCase::tag);
                 }
             }
         }
-        if (item == cases.end()) {
-            report(pattern.span, "pattern must name a case of enum '" +
-                                     std::string(describe_type(subject)) + "'");
-            return std::nullopt;
+        return item == cases.end() ? nullptr : &*item;
+    }
+
+    std::optional<CheckedPattern> analyze_pattern(Function &function, ast::ExprId id, Id value,
+                                                  Type type, hir::MatchArm &arm, bool nested) {
+        using Kind = ast::ExprKind;
+        const auto &pattern = input().expressions[id];
+        const auto cases = match_cases(type);
+        const auto span = pattern.span;
+        const auto kind = pattern.kind;
+        if (kind == Kind::Name && pattern.token.text == "_") {
+            return CheckedPattern{};
         }
-        if (arguments.size() != item->payload.size()) {
-            report(pattern.span, "enum pattern expects " + std::to_string(item->payload.size()) +
+        std::span<const ast::ExprId> arguments;
+        const auto *item = match_constructor(pattern, type, cases, arguments);
+        if (item) {
+            const auto option = type_argument(type, StructuralKind::Option);
+            const auto result = type_argument(type, StructuralKind::Result);
+            const bool variant = option || result;
+            const bool bareConstructor = kind == Kind::Call || kind == Kind::Invoke;
+            if (arguments.size() != item->payload.size() ||
+                (type == Type::Bool && kind != Kind::Boolean) ||
+                (option && item->tag == 0 && bareConstructor)) {
+                if (variant) {
+                    report(
+                        span,
+                        "expected an Option or Result case with a payload pattern where required");
+                } else {
+                    report(span, "enum pattern expects " + std::to_string(item->payload.size()) +
                                      " payload bindings");
-            return std::nullopt;
-        }
-        for (Id index = 0; index < arguments.size(); ++index) {
-            if (!bind_pattern(input().expressions[arguments[index]], item->payload[index],
-                              ExprKind::EnumPayload, index, bindings)) {
+                }
                 return std::nullopt;
             }
+            const bool payloadEnum = !variant && type != Type::Bool &&
+                                     (!instance_arguments(type).empty() ||
+                                      std::ranges::any_of(cases, [](const EnumCase &other) {
+                                          return !other.payload.empty();
+                                      }));
+            auto tag = value;
+            if (variant || payloadEnum) {
+                tag = append({.kind = variant ? ExprKind::VariantTag : ExprKind::EnumTag,
+                              .type = variant ? Type::Bool : Type::Int,
+                              .span = span,
+                              .operands = {value}});
+            }
+            const auto literal =
+                append({.kind = payloadEnum                     ? ExprKind::Integer
+                                : variant || type == Type::Bool ? ExprKind::Boolean
+                                                                : ExprKind::EnumCase,
+                        .type = result_.module.expressions[tag].type,
+                        .span = span,
+                        .integer = item->tag});
+            match_test(arm, match_equal(tag, literal, span));
+
+            CheckedPattern checked{.tag = item->tag};
+            for (Id index = 0; index < arguments.size(); ++index) {
+                const auto child = arguments[index];
+                const auto part = append({.kind = !variant    ? ExprKind::EnumPayload
+                                                  : item->tag ? ExprKind::VariantValue
+                                                              : ExprKind::VariantError,
+                                          .type = item->payload[index],
+                                          .span = input().expressions[child].span,
+                                          .operands = {value},
+                                          .integer = item->tag,
+                                          .target = index});
+                auto typed =
+                    analyze_pattern(function, child, part, item->payload[index], arm, true);
+                if (!typed) {
+                    return std::nullopt;
+                }
+                checked.payload.push_back(std::move(*typed));
+            }
+            return checked;
         }
-        return item->tag;
+        if (nested && kind == Kind::Name && pattern.token.text != "this" &&
+            pattern.token.text != "super") {
+            const auto local = bind(function, pattern.token, type, false);
+            arm.bindings.push_back(
+                {.kind = StmtKind::Bind, .span = span, .value = value, .local = local});
+            return CheckedPattern{};
+        }
+        if (nested && (kind == Kind::Integer || kind == Kind::Float || kind == Kind::String ||
+                       kind == Kind::Character || kind == Kind::Boolean || kind == Kind::Unary ||
+                       (kind == Kind::Null && pattern.token.text == "null"))) {
+            const auto literal = pattern_literal(id, type);
+            const auto actual = result_.module.expressions[literal].type;
+            require_type(actual, type, span, "pattern literal type");
+            if (actual != type || actual == Type::Error) {
+                return std::nullopt;
+            }
+            match_test(arm, match_equal(value, literal, span));
+            return CheckedPattern{.literal = literal};
+        }
+        if (type == Type::Bool) {
+            report(span, "expected a Boolean literal or '_' in match pattern");
+        } else if (type_argument(type, StructuralKind::Option) ||
+                   type_argument(type, StructuralKind::Result)) {
+            report(span, "expected an Option or Result case with a payload pattern where required");
+        } else if (!cases.empty()) {
+            report(span,
+                   "pattern must name a case of enum '" + std::string(describe_type(type)) + "'");
+        } else {
+            report(span, "expected a payload pattern");
+        }
+        return std::nullopt;
+    }
+
+    Id pattern_literal(ast::ExprId id, Type type) {
+        const auto &pattern = input().expressions[id];
+        if (pattern.kind == ast::ExprKind::Unary) {
+            const auto &operand = input().expressions[pattern.operands.front()];
+            if (operand.kind == ast::ExprKind::Float) {
+                auto text = operand.token.text;
+                if (pattern.token.text == "-") {
+                    text.insert(text.begin(), '-');
+                }
+                Expr literal{.kind = ExprKind::Float, .type = Type::Error, .span = pattern.span};
+                set_float(literal, std::move(text), type);
+                return append(std::move(literal));
+            }
+        }
+        return analyze_expr(id, type);
     }
 
     Body analyze_match(Function &function, const ast::Stmt &source, Id subject, Type type) {
@@ -2523,86 +2992,58 @@ class Analyzer {
         const auto subjectSpan = input().expressions[*source.value].span;
         const auto load =
             append({.kind = ExprKind::Load, .type = type, .span = subjectSpan, .target = slot});
-        const auto option = type_argument(type, StructuralKind::Option);
-        const auto result = type_argument(type, StructuralKind::Result);
-        const bool variant = option || result;
-        const bool payloadEnum =
-            !instance_arguments(type).empty() ||
-            std::ranges::any_of(cases, [](const EnumCase &item) { return !item.payload.empty(); });
-        auto discriminator = load;
-        if (variant || payloadEnum) {
-            discriminator = append({.kind = variant ? ExprKind::VariantTag : ExprKind::EnumTag,
-                                    .type = variant ? Type::Bool : Type::Int,
-                                    .span = subjectSpan,
-                                    .operands = {load}});
-        }
         Stmt dispatch{.kind = StmtKind::Match, .span = source.span};
-        std::unordered_set<std::int64_t> seen;
+        std::vector<CheckedPattern> patterns;
+        patterns.reserve(source.arms.size());
+        PatternMatrix previous;
+        const auto types = std::span(&type, 1);
         bool complete = false;
         bool allReturn = true;
         for (const auto &arm : source.arms) {
-            const auto &pattern = input().expressions[arm.pattern];
+            const auto span = input().expressions[arm.pattern].span;
             if (complete) {
-                report(pattern.span, "unreachable match arm");
+                report(span, "unreachable match arm");
                 continue;
             }
-            const bool wildcard = pattern.kind == ast::ExprKind::Name && pattern.token.text == "_";
-            std::vector<PatternBinding> bindings;
-            std::optional<std::int64_t> tag;
-            if (!wildcard) {
-                tag = match_tag(pattern, type, cases, bindings);
-                if (!tag) {
-                    continue;
-                }
-                if (!seen.insert(*tag).second) {
-                    report(pattern.span, "duplicate match pattern");
-                    continue;
-                }
-            }
-            complete = wildcard || seen.size() == cases.size();
             hir::MatchArm branch{.span = arm.span};
-            if (!complete) {
-                const bool nominal = nominal_id(type).has_value();
-                const auto literalType = result_.module.expressions[discriminator].type;
-                const auto literalKind = payloadEnum ? ExprKind::Integer
-                                         : nominal   ? ExprKind::EnumCase
-                                                     : ExprKind::Boolean;
-                const auto literal = append({.kind = literalKind,
-                                             .type = literalType,
-                                             .span = pattern.span,
-                                             .integer = *tag});
-                branch.condition = append({.kind = ExprKind::Binary,
-                                           .type = Type::Bool,
-                                           .span = pattern.span,
-                                           .operands = {discriminator, literal},
-                                           .text = "=="});
-            }
             scopes_.emplace_back();
-            for (const auto &binding : bindings) {
-                const auto payload = append({.kind = binding.kind,
-                                             .type = binding.type,
-                                             .span = binding.name.span,
-                                             .operands = {load},
-                                             .integer = *tag,
-                                             .target = binding.index});
-                const auto local = bind(function, binding.name, binding.type, false);
-                branch.body.push_back({.kind = StmtKind::Bind,
-                                       .span = binding.name.span,
-                                       .value = payload,
-                                       .local = local});
+            auto pattern = analyze_pattern(function, arm.pattern, load, type, branch, false);
+            if (!pattern || !pattern_useful(previous, {&*pattern}, types)) {
+                if (pattern) {
+                    report(span, "duplicate match pattern or unreachable match arm");
+                }
+                scopes_.pop_back();
+                continue;
+            }
+            if (arm.guard) {
+                branch.guard = analyze_expr(*arm.guard, Type::Bool);
+                const auto &guard = result_.module.expressions[*branch.guard];
+                if (guard.type != Type::Never) {
+                    require_type(guard.type, Type::Bool, guard.span, "match guard type");
+                }
+            } else {
+                patterns.push_back(std::move(*pattern));
+                previous.push_back({&patterns.back()});
+                complete = !pattern_useful(previous, {nullptr}, types);
+                if (complete) {
+                    branch.condition.reset();
+                }
             }
             auto nested = analyze_block(function, arm.body);
             scopes_.pop_back();
-            allReturn = allReturn && nested.returns;
-            branch.body.insert(branch.body.end(),
-                               std::make_move_iterator(nested.statements.begin()),
-                               std::make_move_iterator(nested.statements.end()));
+            allReturn =
+                allReturn &&
+                (nested.returns ||
+                 (branch.guard && result_.module.expressions[*branch.guard].type == Type::Never));
+            branch.body = std::move(nested.statements);
             dispatch.arms.push_back(std::move(branch));
         }
         if (!complete) {
             std::string missing;
             for (const auto &item : cases) {
-                if (!seen.contains(item.tag)) {
+                CheckedPattern pattern{.tag = item.tag,
+                                       .payload = std::vector<CheckedPattern>(item.payload.size())};
+                if (pattern_useful(previous, {&pattern}, types)) {
                     if (!missing.empty()) {
                         missing += ", ";
                     }
@@ -2744,6 +3185,10 @@ class Analyzer {
 
     Id analyze_expr(ast::ExprId sourceId, Type expected = Type::Error) {
         const auto &source = input().expressions[sourceId];
+        if (source.kind == ast::ExprKind::Call && source.token.text == "super") {
+            report(source.span, "super(...) must be the first statement of a derived constructor");
+            return append({.kind = ExprKind::MethodCall, .type = Type::Error, .span = source.span});
+        }
         if (source.kind == ast::ExprKind::Call && is_variant_constructor(source.token.text)) {
             return analyze_variant(source, expected);
         }
@@ -2771,6 +3216,11 @@ class Analyzer {
         if (auto call = analyze_indirect_call(source)) {
             return append_with_context(std::move(*call), expected);
         }
+        if (source.kind == ast::ExprKind::Call) {
+            if (const auto operation = concurrency_operation(source.token.text)) {
+                return append_with_context(analyze_concurrency(source, *operation), expected);
+            }
+        }
         if (auto variant = enum_case(source)) {
             if (const auto id = nominal_id(variant->type);
                 id && !nominalGenericParameters_[*id].empty()) {
@@ -2787,7 +3237,7 @@ class Analyzer {
             return append(std::move(*variant));
         }
         if (auto reference = function_reference(sourceId, expected)) {
-            return append(std::move(*reference));
+            return append_with_context(std::move(*reference), expected);
         }
         if (const auto field = static_field(source)) {
             return append_with_context({.kind = ExprKind::Field,
@@ -2870,6 +3320,11 @@ class Analyzer {
                 expression.kind = ExprKind::Load;
                 expression.type = local->type;
                 expression.target = local->id;
+                if (local->referenceView) {
+                    return coerce_reference(
+                        coerce_reference(append(std::move(expression)), *local->referenceView),
+                        expected);
+                }
             }
             break;
         case ast::ExprKind::Unary:
@@ -2929,7 +3384,17 @@ class Analyzer {
                 expression.typeOperand = target;
                 expression.type = Type::Bool;
                 expression.integer = operand == target ? 1 : 0;
-                if (semantic_nullable_payload(operand) == target) {
+                const auto origin =
+                    declaration_id(semantic_nullable_payload(operand).value_or(operand));
+                const auto wanted = declaration_id(target);
+                const auto reference = [&](Id id) {
+                    const auto &nominal = result_.module.nominalTypes[id];
+                    return !nominal.underlying && nominal.kind != ast::NominalKind::Enum;
+                };
+                if (wanted && reference(*wanted) &&
+                    ((origin && reference(*origin)) || genericBounds_.contains(operand))) {
+                    expression.text = "runtime-type";
+                } else if (semantic_nullable_payload(operand) == target) {
                     expression.text = "present";
                 }
             }
@@ -2979,24 +3444,65 @@ class Analyzer {
         return append_with_context(std::move(expression), expected);
     }
 
+    Expr analyze_concurrency(const ast::Expr &source, ConcurrencyOp operation) {
+        const auto target = static_cast<Id>(operation);
+        const auto &signature = *concurrency_signature(target);
+        Expr result{.kind = ExprKind::Concurrency,
+                    .type = Type::Error,
+                    .span = source.span,
+                    .text = std::string(signature.name),
+                    .target = target};
+        if (source.operands.size() != signature.arity) {
+            report(source.span, "incorrect argument count for '" + result.text + "'");
+            return result;
+        }
+        if (operation == ConcurrencyOp::BlockOn && activeAsync_) {
+            report(source.span, "use await instead of blockOn inside an async function");
+        }
+        for (Id index = 0; index < signature.arity; ++index) {
+            const bool callback = signature.callback == index;
+            const auto expected =
+                callback ? structural_type({.kind = StructuralKind::Function,
+                                            .arguments = {signature.callbackArgument, Type::Int}})
+                         : signature.parameters[index];
+            const auto value = analyze_expr(source.operands[index], expected);
+            const auto &operand = result_.module.expressions[value];
+            require_type(operand.type, expected, operand.span, "concurrency argument type");
+            if (callback && operation != ConcurrencyOp::WithGroup && operand.type != Type::Error &&
+                !((operand.kind == ExprKind::Lambda ||
+                   operand.kind == ExprKind::FunctionReference) &&
+                  operand.operands.empty())) {
+                report(operand.span,
+                       "worker entry must be a directly supplied capture-free function");
+            }
+            result.operands.push_back(value);
+        }
+        result.type = signature.result;
+        return result;
+    }
+
     Id analyze_lambda(const ast::Expr &source, Type expected) {
         const auto *context = result_.module.types.find(expected);
         const auto expectedResult = context && context->shape.kind == StructuralKind::Function
                                         ? context->shape.arguments.back()
                                         : Type::Error;
         TypeShape shape{.kind = StructuralKind::Function};
-        Function frame{};
+        Function frame{.name = "<lambda>", .span = source.span, .source = currentUnit_};
         scopes_.emplace_back();
         for (const auto &parameter : source.lambdaParameters) {
             const auto type = value_type(parameter.type);
             shape.arguments.push_back(type);
+            frame.params.push_back(type);
             bind(frame, parameter.name, type, false);
         }
+        lambdaFrames_.push_back({scopes_.size() - 1, frame});
         const auto parentResult = std::exchange(
             activeReturnType_, expectedResult == Type::Error ? Type::Unit : expectedResult);
         const auto parentAsync = std::exchange(activeAsync_, false);
         const auto parentUnsafe = std::exchange(activeUnsafe_, false);
         const auto body = analyze_expr(source.operands.front(), expectedResult);
+        auto captures = std::move(lambdaFrames_.back().values);
+        lambdaFrames_.pop_back();
         activeReturnType_ = parentResult;
         activeAsync_ = parentAsync;
         activeUnsafe_ = parentUnsafe;
@@ -3007,30 +3513,45 @@ class Analyzer {
         const auto type = std::ranges::find(shape.arguments, Type::Error) != shape.arguments.end()
                               ? Type::Error
                               : structural_type(std::move(shape));
-        return append(
-            {.kind = ExprKind::Lambda, .type = type, .span = source.span, .operands = {body}});
+        if (type == Type::Error) {
+            return append({.kind = ExprKind::Lambda, .type = type, .span = source.span});
+        }
+        for (const auto &entry : activeTypeParameters_) {
+            frame.genericParameters.push_back(entry.second);
+        }
+        std::ranges::sort(frame.genericParameters);
+        frame.result = bodyValue.type;
+        frame.body.push_back(
+            {.kind = frame.result == Type::Unit ? StmtKind::Expression : StmtKind::Return,
+             .span = bodyValue.span,
+             .value = body});
+        const auto target = lambdaFunctions_.size();
+        auto arguments = frame.genericParameters;
+        lambdaFunctions_.push_back(std::move(frame));
+        return append_with_context({.kind = ExprKind::Lambda,
+                                    .type = type,
+                                    .span = source.span,
+                                    .operands = std::move(captures),
+                                    .target = target,
+                                    .typeArguments = std::move(arguments)},
+                                   expected);
     }
 
     std::optional<Expr> analyze_indirect_call(const ast::Expr &source) {
         const bool named = source.kind == ast::ExprKind::Call;
-        const bool lambda =
+        const bool invoke =
             source.kind == ast::ExprKind::Invoke &&
-            input().expressions[source.operands.front()].kind == ast::ExprKind::Lambda;
-        if (!named && !lambda) {
+            input().expressions[source.operands.front()].kind != ast::ExprKind::Member;
+        if (!named && !invoke) {
             return std::nullopt;
         }
         Expr result{.kind = ExprKind::IndirectCall, .type = Type::Error, .span = source.span};
         if (named) {
-            for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
-                const auto entry = scope->find(source.token.text);
-                if (entry != scope->end()) {
-                    const auto &binding = entry->second;
-                    result.operands.push_back(append({.kind = ExprKind::Load,
-                                                      .type = binding.type,
-                                                      .span = source.token.span,
-                                                      .target = binding.id}));
-                    break;
-                }
+            if (const auto binding = lookup_local(source.token)) {
+                result.operands.push_back(append({.kind = ExprKind::Load,
+                                                  .type = binding->type,
+                                                  .span = source.token.span,
+                                                  .target = binding->id}));
             }
             if (result.operands.empty()) {
                 return std::nullopt;
@@ -3038,6 +3559,12 @@ class Analyzer {
         } else {
             result.operands.push_back(analyze_expr(source.operands.front()));
         }
+        return finish_indirect_call(source, std::move(result),
+                                    std::span(source.operands).subspan(named ? 0 : 1));
+    }
+
+    Expr finish_indirect_call(const ast::Expr &source, Expr result,
+                              std::span<const ast::ExprId> arguments) {
         const auto callable = result_.module.expressions[result.operands.front()].type;
         const auto *type = result_.module.types.find(callable);
         if (!type || type->shape.kind != StructuralKind::Function) {
@@ -3046,7 +3573,6 @@ class Analyzer {
             }
             return result;
         }
-        const auto arguments = std::span(source.operands).subspan(named ? 0 : 1);
         const auto &signature = type->shape.arguments;
         if (arguments.size() + 1 != signature.size()) {
             report(source.span, "incorrect argument count for function value");
@@ -3120,7 +3646,8 @@ class Analyzer {
                     argument = substitute(argument, bindings);
                 }
             }
-            if (contextual && shape != context->shape) {
+            if (contextual && shape != context->shape &&
+                !assignable(structural_type(shape), expected)) {
                 continue;
             }
             if (selected &&
@@ -3254,7 +3781,8 @@ class Analyzer {
             if (actual == expected) {
                 return 0;
             }
-            return semantic_nullable_payload(expected) == actual || assignable(actual, expected)
+            const auto payload = semantic_nullable_payload(expected);
+            return (payload && assignable(actual, *payload)) || assignable(actual, expected)
                        ? std::optional(1U)
                        : std::nullopt;
         }
@@ -3310,6 +3838,13 @@ class Analyzer {
             if (left.kind != right.kind || left.declaration != right.declaration ||
                 left.asynchronous != right.asynchronous ||
                 left.arguments.size() != right.arguments.size()) {
+                if (left.kind == StructuralKind::NominalInstance &&
+                    right.kind == StructuralKind::NominalInstance &&
+                    left.declaration != right.declaration) {
+                    if (const auto base = nominal_view(actual, left.declaration)) {
+                        return infer(formal, *base, bindings);
+                    }
+                }
                 return true;
             }
             for (Id index = 0; index < left.arguments.size(); ++index) {
@@ -3455,15 +3990,7 @@ class Analyzer {
         for (Id index = 0; index < args.size(); ++index) {
             if (specified[index]) {
                 const auto id = *specified[index];
-                const auto &actual = result_.module.expressions[id];
-                if (semantic_nullable_payload(parameters[index]) != actual.type) {
-                    operands.push_back(id);
-                } else {
-                    operands.push_back(append({.kind = ExprKind::LiftNullable,
-                                               .type = parameters[index],
-                                               .span = actual.span,
-                                               .operands = {id}}));
-                }
+                operands.push_back(contextualize(id, parameters[index]));
             } else {
                 operands.push_back(analyze_expr(args[index], parameters[index]));
             }
@@ -3544,8 +4071,7 @@ class Analyzer {
             const auto bindings =
                 substitutions(nominalGenericParameters_[*id], instance_arguments(receiver));
             for (const auto &method : nominalContracts_[*id].methods) {
-                if (has_modifier(method.source->modifiers, "private") ||
-                    has_modifier(method.source->modifiers, "protected")) {
+                if (has_modifier(method.source->modifiers, "private")) {
                     add(method, bindings);
                 }
             }
@@ -3554,11 +4080,84 @@ class Analyzer {
         } while (id);
     }
 
+    std::optional<Type> nominal_view(Type receiver, Id owner, unsigned depth = 0) {
+        if (depth >= 64) {
+            return std::nullopt;
+        }
+        if (const auto id = declaration_id(receiver)) {
+            if (*id == owner) {
+                return receiver;
+            }
+            const auto bindings =
+                substitutions(nominalGenericParameters_[*id], instance_arguments(receiver));
+            for (const auto base : nominalContracts_[*id].baseTypes) {
+                if (const auto found = nominal_view(substitute(base, bindings), owner, depth + 1)) {
+                    return found;
+                }
+            }
+        } else if (const auto bounds = genericBounds_.find(receiver);
+                   bounds != genericBounds_.end()) {
+            for (const auto bound : bounds->second) {
+                if (const auto found = nominal_view(bound, owner, depth + 1)) {
+                    return found;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    MethodSignature effective_implementation(const EffectiveMethod &method) {
+        auto signature = method.signature;
+        if (!method.classImplementation && method.defaults.size() == 1) {
+            const auto &provider = nominalContracts_[method.defaults.front()];
+            const auto candidate = std::ranges::find_if(provider.methods, [&](const auto &item) {
+                return item.source->hasBody && same_method(signature, item);
+            });
+            if (candidate != provider.methods.end()) {
+                signature = *candidate;
+            }
+        }
+        return signature;
+    }
+
+    void prepare_method_implementations() {
+        for (Id id = 0; id < nominalContracts_.size(); ++id) {
+            auto &type = result_.module.nominalTypes[id];
+            if (!type.nativeFields) {
+                continue;
+            }
+            const auto candidate = self_type(id);
+            for (const auto &effective : nominalContracts_[id].effective) {
+                const auto &signature = effective.signature;
+                if (signature.staticMethod) {
+                    continue;
+                }
+                const auto selected = effective_implementation(effective);
+                const auto implementation = nativeMethods_.find(selected.source);
+                const auto owner = nominal_view(candidate, selected.owner);
+                if (implementation == nativeMethods_.end() || !owner) {
+                    continue;
+                }
+                const auto ownerArguments = instance_arguments(*owner);
+                type.implementations.push_back(
+                    {.name = signature.source->name.text,
+                     .function = implementation->second,
+                     .parameters = signature.params,
+                     .methodParameters = signature.generics,
+                     .ownerArguments = {ownerArguments.begin(), ownerArguments.end()},
+                     .result = signature.result,
+                     .asynchronous = signature.asynchronous,
+                     .interfaceSlots = effective.interfaceSlots});
+            }
+        }
+    }
+
     Expr check_member_call(const ast::Expr &source, Expr result, std::span<const ast::ExprId> args,
                            const std::vector<Function> &signatures, Type expected,
                            std::span<const std::optional<Id>> nativeTargets,
                            std::string_view unsupported, bool allowDefaults = false,
-                           std::span<const Type> ownerArguments = {}) {
+                           std::span<const Type> ownerArguments = {},
+                           std::optional<Overload> *selected = nullptr) {
         std::vector<Id> ids;
         for (Id id = 0; id < signatures.size(); ++id) {
             ids.push_back(id);
@@ -3579,8 +4178,11 @@ class Analyzer {
             result.typeArguments.insert(result.typeArguments.end(),
                                         selection->genericArguments.begin(),
                                         selection->genericArguments.end());
-        } else {
+        } else if (!selected) {
             require_native_support(source.span, std::string(unsupported));
+        }
+        if (selected) {
+            *selected = selection;
         }
         result.type = selection->result;
         if (callee.asynchronous) {
@@ -3695,17 +4297,36 @@ class Analyzer {
         std::unordered_set<Type> visited;
         collect_nominal_methods(receiver, callee.token, staticType != nullptr, methods, visited);
         if (methods.empty()) {
+            for (auto candidate = receiver; declaration_id(candidate);
+                 candidate = class_base(candidate).value_or(Type::Error)) {
+                if (!nominalContracts_[*declaration_id(candidate)].fields.contains(
+                        callee.token.text)) {
+                    continue;
+                }
+                Expr field{.kind = ExprKind::Field,
+                           .type = Type::Error,
+                           .span = callee.span,
+                           .operands = result.operands};
+                if (staticType) {
+                    const auto signature = static_field(callee);
+                    field.type = signature ? signature->type : Type::Error;
+                } else {
+                    analyze_member(callee, field);
+                }
+                return finish_indirect_call(source,
+                                            {.kind = ExprKind::IndirectCall,
+                                             .type = Type::Error,
+                                             .span = source.span,
+                                             .operands = {append(std::move(field))}},
+                                            args);
+            }
             report(callee.token.span, "no accessible method '" + callee.token.text + "'");
             return result;
         }
         std::vector<Function> signatures;
         std::vector<std::optional<Id>> nativeTargets;
-        for (auto &method : methods) {
-            const auto native = nativeMethods_.find(method.source);
-            nativeTargets.push_back(native != nativeMethods_.end() &&
-                                            declaration_id(receiver) == method.owner
-                                        ? std::optional(native->second)
-                                        : std::nullopt);
+        for (auto method : methods) {
+            nativeTargets.push_back(std::nullopt);
             if (staticType) {
                 const auto &outer = nominalGenericParameters_[staticType->id];
                 method.generics.insert(method.generics.begin(), outer.begin(), outer.end());
@@ -3717,10 +4338,69 @@ class Analyzer {
                                   .genericParameters = std::move(method.generics),
                                   .requiredParameters = method.requiredParameters});
         }
-        return check_member_call(source, std::move(result), args, signatures, expected,
-                                 nativeTargets, "nominal method calls", true,
-                                 staticType ? std::span<const Type>{}
-                                            : instance_arguments(receiver));
+        std::optional<Overload> selection;
+        auto call = check_member_call(source, std::move(result), args, signatures, expected,
+                                      nativeTargets, "nominal method calls", true, {}, &selection);
+        if (!selection) {
+            return call;
+        }
+        const auto &method = methods[selection->id];
+        const auto owner = nominal_view(receiver, method.owner);
+        const auto implementation = nativeMethods_.find(method.source);
+        const auto &baseSyntax = input().expressions[base];
+        const bool direct =
+            staticType ||
+            (baseSyntax.kind == ast::ExprKind::Name && baseSyntax.token.text == "super") ||
+            has_modifier(method.source->modifiers, "private");
+        const auto dispatchReceiver = declaration_id(receiver) ? std::optional(receiver) : owner;
+        if (!direct && dispatchReceiver) {
+            const auto &nominal = result_.module.nominalTypes[*declaration_id(*dispatchReceiver)];
+            if (nominal.nativeFields || nominal.kind == ast::NominalKind::Interface) {
+                if (args.size() < method.params.size() && owner &&
+                    implementation != nativeMethods_.end()) {
+                    // Defaults belong to the selected declaration. Dispatch only once all
+                    // arguments have been bound, even if the override defines other defaults.
+                    call.kind = ExprKind::Call;
+                    call.target = implementation->second;
+                    call.dispatchDefault = true;
+                    call.operands.front() = coerce_reference(call.operands.front(), *owner);
+                    const auto outer = instance_arguments(*owner);
+                    call.typeArguments.assign(outer.begin(), outer.end());
+                    call.typeArguments.insert(call.typeArguments.end(),
+                                              selection->genericArguments.begin(),
+                                              selection->genericArguments.end());
+                    return call;
+                }
+                if (receiver != *dispatchReceiver) {
+                    call.operands.front() =
+                        coerce_reference(call.operands.front(), *dispatchReceiver);
+                }
+                const auto bindings = substitutions(method.generics, selection->genericArguments);
+                for (const auto parameter : method.params) {
+                    call.dispatchParameters.push_back(substitute(parameter, bindings));
+                }
+                call.typeArguments = selection->genericArguments;
+                if (nominal.kind == ast::NominalKind::Interface) {
+                    call.interfaceSlot = interfaceSlots_.at(method.source);
+                }
+                call.integer = 1;
+                return call;
+            }
+        }
+        if (!owner || implementation == nativeMethods_.end()) {
+            require_native_support(source.span, "nominal method calls");
+            return call;
+        }
+        call.kind = ExprKind::Call;
+        call.target = implementation->second;
+        if (!staticType) {
+            call.operands.front() = coerce_reference(call.operands.front(), *owner);
+            const auto outer = instance_arguments(*owner);
+            call.typeArguments = {outer.begin(), outer.end()};
+        }
+        call.typeArguments.insert(call.typeArguments.end(), selection->genericArguments.begin(),
+                                  selection->genericArguments.end());
+        return call;
     }
 
     std::optional<Expr> enum_case(const ast::Expr &source, bool allowPayload = false) {
@@ -3988,9 +4668,9 @@ class Analyzer {
         if (map) {
             elements.push_back(second.value_or(Type::Error));
         }
-        Expr result{.kind = array ? ExprKind::IntArray
-                            : map ? ExprKind::StringIntMap
-                                  : ExprKind::StringSet,
+        Expr result{.kind = array ? ExprKind::ArrayLiteral
+                            : map ? ExprKind::MapLiteral
+                                  : ExprKind::SetLiteral,
                     .type = Type::Error,
                     .span = source.span};
         if (source.operands.empty() && !first) {
@@ -4015,9 +4695,6 @@ class Analyzer {
                              : !map          ? "set element type"
                              : position == 0 ? "map key type"
                                              : "map value type");
-            }
-            if (array && item.kind != ExprKind::Integer) {
-                result.kind = ExprKind::DynamicIntArray;
             }
             result.operands.push_back(value);
         }
@@ -4081,15 +4758,51 @@ class Analyzer {
     }
 
     Id append_with_context(Expr expression, Type expected) {
-        const auto span = expression.span;
+        return contextualize(append(std::move(expression)), expected);
+    }
+
+    Id contextualize(Id id, Type expected) {
+        const auto span = result_.module.expressions[id].span;
         const auto payload = semantic_nullable_payload(expected);
-        const bool lift = payload && expression.type == *payload;
-        const auto id = append(std::move(expression));
-        if (lift) {
-            return append(
-                {.kind = ExprKind::LiftNullable, .type = expected, .span = span, .operands = {id}});
+        if (payload) {
+            const auto value = coerce_reference(id, *payload);
+            if (result_.module.expressions[value].type == *payload) {
+                return append({.kind = ExprKind::LiftNullable,
+                               .type = expected,
+                               .span = span,
+                               .operands = {value}});
+            }
         }
-        return id;
+        return coerce_reference(id, expected);
+    }
+
+    Id coerce_reference(Id id, Type expected) {
+        const auto actual = result_.module.expressions[id].type;
+        if (actual == expected) {
+            return id;
+        }
+        if (const auto *shape = result_.module.types.find(expected);
+            shape && shape->shape.kind == StructuralKind::Function &&
+            assignable(actual, expected)) {
+            return append({.kind = ExprKind::ConvertFunction,
+                           .type = expected,
+                           .span = result_.module.expressions[id].span,
+                           .operands = {id}});
+        }
+        const auto origin = declaration_id(actual);
+        const auto target = declaration_id(expected);
+        const auto reference = [&](Id id) {
+            const auto &type = result_.module.nominalTypes[id];
+            return !type.underlying && type.kind != ast::NominalKind::Enum;
+        };
+        if ((!origin && !genericBounds_.contains(actual)) || (origin && !reference(*origin)) ||
+            !target || !reference(*target) || !assignable(actual, expected)) {
+            return id;
+        }
+        return append({.kind = ExprKind::UpcastReference,
+                       .type = expected,
+                       .span = result_.module.expressions[id].span,
+                       .operands = {id}});
     }
 
     Id append(Expr expression) {
@@ -4283,8 +4996,10 @@ class Analyzer {
     std::unordered_map<std::string, Id> foreignSymbols_;
     Id nextTypeParameter_{};
     std::unordered_map<const ast::Function *, Id> nativeMethods_;
+    std::unordered_map<const ast::Function *, Id> interfaceSlots_;
     std::unordered_map<const ast::Function *, Id> nativeConstructors_;
     std::unordered_map<Id, Id> defaultConstructors_;
+    std::unordered_map<Id, Id> fieldInitializers_;
     std::unordered_map<std::string, Type> activeTypeParameters_;
     std::unordered_map<Type, std::vector<Type>> genericBounds_;
     std::vector<const ast::Nominal *> nominalDeclarations_;
@@ -4292,6 +5007,8 @@ class Analyzer {
     std::vector<std::vector<Type>> nominalBaseTypes_;
     std::vector<BoundUse> pendingBounds_;
     std::vector<std::unordered_map<std::string, Local>> scopes_;
+    std::vector<LambdaFrame> lambdaFrames_;
+    std::vector<Function> lambdaFunctions_;
 };
 
 } // namespace

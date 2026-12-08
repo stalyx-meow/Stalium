@@ -2,6 +2,7 @@
 
 #include "stalium/ast/ast.hpp"
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <deque>
@@ -40,9 +41,37 @@ enum class Type : std::uint32_t {
     NullableStringSet,
     IntOption,
     IntStringResult,
-    IntTask
+    IntTask,
+    TaskGroup,
+    ScopedTask,
+    NativeThread
 };
 using Id = std::size_t;
+
+enum class ConcurrencyOp {
+    WithGroup,
+    Spawn,
+    Join,
+    Cancel,
+    IsCancelled,
+    StartThread,
+    JoinThread,
+    ReadByte,
+    Sleep,
+    BlockOn
+};
+
+struct ConcurrencySignature {
+    std::string_view name;
+    Type result;
+    Id arity;
+    std::array<Type, 3> parameters{};
+    std::optional<Id> callback;
+    Type callbackArgument{Type::Int};
+};
+
+[[nodiscard]] const ConcurrencySignature *concurrency_signature(Id operation);
+[[nodiscard]] std::optional<ConcurrencyOp> concurrency_operation(std::string_view name);
 
 enum class StructuralKind {
     Array,
@@ -107,10 +136,11 @@ enum class ExprKind {
     ForeignCall,
     Lambda,
     FunctionReference,
+    ConvertFunction,
     IndirectCall,
+    Concurrency,
     Await,
-    IntArray,
-    DynamicIntArray,
+    ArrayLiteral,
     Null,
     Empty,
     UnwrapNullable,
@@ -119,8 +149,10 @@ enum class ExprKind {
     SafeMember,
     Field,
     AssignField,
+    UpcastReference,
     MethodCall,
     ConstructClass,
+    InitializeClass,
     EnumCase,
     EnumTag,
     EnumPayload,
@@ -133,14 +165,31 @@ enum class ExprKind {
     VariantValue,
     VariantError,
     PropagateResult,
-    StringIntMap,
-    StringSet,
+    MapLiteral,
+    SetLiteral,
     MapLookup,
     Contains,
     CollectionLength,
     Index,
+    AssignIndex,
     ArrayLength,
     Print
+};
+
+struct DispatchTarget {
+    Type receiver;
+    Id function;
+};
+
+struct MethodImplementation {
+    std::string name;
+    Id function;
+    std::vector<Type> parameters;
+    std::vector<Type> methodParameters;
+    std::vector<Type> ownerArguments;
+    Type result;
+    bool asynchronous{};
+    std::vector<Id> interfaceSlots;
 };
 
 struct Expr {
@@ -155,6 +204,10 @@ struct Expr {
     Id source{};
     std::vector<Type> typeArguments;
     std::optional<Type> typeOperand;
+    std::vector<DispatchTarget> dispatchTargets;
+    std::vector<Type> dispatchParameters;
+    std::optional<Id> interfaceSlot;
+    bool dispatchDefault{};
 };
 
 struct MatchArm;
@@ -174,6 +227,8 @@ struct Stmt {
 struct MatchArm {
     ast::SourceSpan span;
     std::optional<Id> condition;
+    std::optional<Id> guard;
+    std::vector<Stmt> bindings;
     std::vector<Stmt> body;
 };
 
@@ -190,6 +245,8 @@ struct Function {
     std::optional<Id> requiredParameters;
     std::vector<Id> defaultArguments;
     bool foreignC{};
+    bool defaultArgumentsOnly{};
+    std::optional<Id> interfaceSlot;
 };
 
 struct NativeClassField {
@@ -205,6 +262,11 @@ struct NominalType {
     ast::NominalKind kind{ast::NominalKind::Enum};
     std::optional<std::vector<NativeClassField>> nativeFields;
     std::vector<Type> genericParameters;
+    std::vector<Type> referenceBases;
+    std::vector<MethodImplementation> implementations;
+    std::optional<Id> genericDeclaration;
+    std::vector<Type> instanceArguments;
+    std::vector<ast::Variance> variance;
 };
 
 struct Module {
@@ -221,6 +283,14 @@ struct Module {
 [[nodiscard]] bool is_native_class_field(Type type, const TypeTable &types,
                                          std::span<const NominalType> nominalTypes);
 [[nodiscard]] bool is_native_class(Type type, std::span<const NominalType> nominalTypes);
+[[nodiscard]] bool is_native_interface(Type type, std::span<const NominalType> nominalTypes);
+[[nodiscard]] bool is_reference_upcast(Type actual, Type expected,
+                                       std::span<const NominalType> nominalTypes);
+[[nodiscard]] std::optional<Type> collection_argument(Type type, const TypeTable &types,
+                                                      StructuralKind kind, Id index = 0);
+[[nodiscard]] bool is_collection(Type type, const TypeTable &types);
+[[nodiscard]] bool is_native_collection_key(Type type, const TypeTable &types,
+                                            std::span<const NominalType> nominals);
 [[nodiscard]] std::optional<Type> native_nullable_payload(Type type, const TypeTable &types,
                                                           std::span<const NominalType> nominals);
 [[nodiscard]] bool is_managed_reference(Type type, const TypeTable &types,

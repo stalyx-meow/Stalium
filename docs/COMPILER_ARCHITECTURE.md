@@ -79,9 +79,12 @@ to per-function slot IDs and emits typed HIR with checked argument and
 return types. MIR lowers statements to basic blocks with explicit branches,
 stores and terminators. It verifies expression references, local stores and
 control-flow destinations before LLVM emission. Array iteration is normalized
-in HIR to an index-driven loop with an evaluate-once iterable. Native read-only
-integer array literals lower to length-prefixed LLVM globals. The LLVM emitter also creates
-expression-level branches for short-circuit evaluation. The driver invokes
+in HIR to an index-driven loop with an evaluate-once iterable. Native array
+literals allocate length-prefixed managed buffers. Maps and Sets call the
+typed table ABI with compiler-generated equality functions. Arrays and maps
+carry precise reference offsets for their elements and use write barriers.
+The LLVM emitter also creates expression-level branches for short-circuit
+evaluation. The driver invokes
 host clang using argument vectors and stages the executable before publishing
 it at the output path.
 
@@ -92,6 +95,12 @@ The default driver passes textual IR to host clang. With
 verify the same IR, set the host target and data layout, and emit an object
 with a native TargetMachine. The driver sends the object and Stalium runtime
 archive to clang for linking.
+
+On Windows x64, the external backend passes the `x86_64-pc-windows-msvc`
+target to Clang and passes the resulting COFF object and runtime library
+to the MSVC-compatible linker selected by CMake. The driver invokes both
+with the Win32 process API and publishes the staged PE executable only
+after linking succeeds.
 
 LLVM must remain behind a `stalium_llvm_backend` target and backend interface. Front-end libraries must not include LLVM headers.
 
@@ -124,5 +133,7 @@ span the graph and call lowering uses these IDs. Diagnostics retain the
 source unit for per-file rendering.
 
 Generated programs link the v1 runtime context ABI. Container allocations
-remain owned by their context through normal process exit. This path has no
-connection to the future moving collector or async executor.
+carry typed tracing offsets. Code generation publishes mutable shadow-stack
+roots and reloads managed leaves across safepoints. Task result layouts supply
+field offsets for relocation. Worker and native-thread callbacks use scalar
+arguments and results at the boundary between isolated contexts.

@@ -96,7 +96,7 @@ fn nullable(rows: Array<Bool>?) -> Bool[]? { return rows }
 fn main() {}
 ]=])
 expect_cli(check "${structural}" 0 "^$" "^$")
-expect_cli(build "${structural}" 1 "^$" "native code generation does not support type")
+expect_cli(llvm "${structural}" 0 "define i32 @main" "^$")
 file(WRITE "${structural}" [=[
 fn pass(rows: Int[][]) -> Float64[][] { return rows }
 ]=])
@@ -115,8 +115,7 @@ import library as lib
 fn main() {}
 ]=])
 expect_cli(check "${structural_dir}/main.stl" 0 "^$" "^$")
-expect_cli(build "${structural_dir}/main.stl" 1 "^$"
-  "library.stl:2:[0-9]+: error: native code generation does not support type")
+expect_cli(llvm "${structural_dir}/main.stl" 0 "define i32 @main" "^$")
 
 set(lambda "${CMAKE_CURRENT_BINARY_DIR}/lambda.stl")
 file(WRITE "${lambda}" [=[
@@ -150,7 +149,7 @@ fn main() {
 }
 ]=])
 expect_cli(check "${generic_values}" 0 "^$" "^$")
-expect_cli(build "${generic_values}" 1 "^$" "native code generation does not support type")
+expect_cli(llvm "${generic_values}" 0 "define i32 @main" "^$")
 file(WRITE "${generic_values}" "fn bad(values: Array<String>) -> Int { return values[0] }\n")
 expect_cli(check "${generic_values}" 1 "^$" "return type")
 file(WRITE "${generic_values}" "fn bad() -> Option<String> { return Some(1) }\n")
@@ -285,7 +284,7 @@ fn main() {
 }
 ]=])
 expect_cli(check "${callables}" 0 "^$" "^$")
-expect_cli(build "${callables}" 1 "^$" "native code generation does not support")
+expect_cli(llvm "${callables}" 0 "define i32 @main" "^$")
 file(WRITE "${callables}" "fn bad(value: Int = false) {}\n")
 expect_cli(check "${callables}" 1 "^$" "default argument type")
 file(WRITE "${callables}" "fn bad(f: (Int) -> Int) { f(false) }\n")

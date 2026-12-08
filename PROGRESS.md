@@ -2,6 +2,97 @@
 
 Last updated: 2026-12-08.
 
+## Moving GC and native concurrency
+
+Generated programs evacuate live young allocations and update registered
+roots, heap edges, suspended task roots, and cached results. Old collection
+captures the heap graph at a safepoint, then marks and reclaims detached
+storage in the background. Each context has one mutator. Snapshot capture
+still visits the heap while that mutator is stopped.
+
+Native task groups drain all children before returning and propagate
+cooperative cancellation. A bounded work-stealing pool schedules jobs.
+Explicit OS threads and worker jobs use isolated contexts, with an `Int`
+argument and result and a capture-free entry point. File byte reads use a
+dedicated blocking pool. Timers use a separate deadline queue.
+
+Review found that a worker could run a sibling while joining a child or
+waiting for I/O. The sibling could then wait for a cancellation request that
+the caller could issue only after the original wait returned. Both new
+regressions failed on that implementation. A worker now runs only the
+specific queued child it is joining, and I/O waits park until completion or
+cancellation. When all workers are parked, queued CPU jobs wait for a free
+worker. General socket and descriptor readiness and resumable worker
+callbacks remain open.
+
+On macOS ARM64 with Apple Clang 21, CMake 4.5.1, Ninja 1.13.2 and GoogleTest
+1.17, the revised concurrency and I/O suite passed 30 repetitions of 14
+tests. The same tests plus automatic old collection passed 15 repetitions
+under ThreadSanitizer. The example emitted an ARM64 Mach-O executable and
+printed `42`, `42`, `42`, and `0`. Its LLVM IR also emitted Windows x64 COFF
+and Linux x86-64 ELF relocatable objects. Windows and Linux runtime execution
+of this batch remains unverified. The published preview packages predate it.
+
+| Verification command | Result |
+| --- | --- |
+| `cmake --preset dev -DSTALIUM_REQUIRE_NATIVE=ON`, `cmake --build --preset dev --parallel 4`, `ctest --preset dev --output-on-failure --parallel 4` | 73/73 passed |
+| `cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON`, `cmake --build --preset release --parallel 4`, `ctest --preset release --output-on-failure --parallel 4` | 73/73 passed |
+| `cmake --build /tmp/stalium-no-sdk-final --parallel 3`, `ctest --test-dir /tmp/stalium-no-sdk-final --output-on-failure --parallel 4` with `STALIUM_ENABLE_LLVM=OFF` and `STALIUM_NATIVE_CLANG=OFF` | 68/68 passed |
+| `cmake --build --preset dev --target format-check` | Passed |
+| `cmake --build --preset dev --target lint` | Passed on macOS SDK 26.5 with clang-tidy 21.1.6 after excluding `modernize-use-trailing-return-type` in `.clang-tidy`. All 30 translation units were processed, with 1,067 reported warnings and exit code 0 |
+| `build/dev/compiler/staliumc build examples/gc_concurrency.stl -o /tmp/stalium-join-demo` followed by `/tmp/stalium-join-demo` | Exited successfully with the expected four lines |
+
+[Example](examples/gc_concurrency.stl) · [Concurrency contract](docs/CONCURRENCY.md) · [GC contract](docs/MEMORY_MODEL.md)
+
+An isolated `<string>` translation unit reproduced `missing '(' after
+'__has_feature'` when the trailing-return style check was enabled. The other
+checks use the normal macOS SDK and compile database. The earlier macOS 15.4
+workaround lacked floating-point `std::from_chars` and is unnecessary.
+
+## Native language expansion
+
+- Arrays, Map values and Set/Map keys use typed layouts. GC follows managed
+  leaves in collection entries. Indexed Array and Map writes preserve
+  evaluation order, support compound updates and use write barriers.
+- Derived classes retain the base field prefix and run base initialization
+  before initializing their own fields. Native dispatch follows the selected
+  class overload or interface method, including compatible generic views.
+  Default arguments are evaluated before dispatch. Calls on `this` during
+  base initialization dispatch within the base currently being initialized.
+- Native closures carry a code pointer and managed capture environment.
+  Escaping closures retain captured values, including `this` and `super`
+  views. Captured objects keep reference identity.
+- Finite native matches support recursive payload patterns and `if (guard)`.
+  Bindings are available to guards. Unguarded arms determine exhaustiveness.
+
+Verified on macOS ARM64 with Apple Clang 21.0.0, CMake 4.5.1, Ninja
+1.13.2 and GoogleTest 1.17.0. The native driver compiled LLVM IR through
+external Clang with target `arm64-apple-darwin25.6.0`. The optional LLVM
+C++ SDK was unavailable in this environment.
+
+| Command | Result |
+| --- | --- |
+| `cmake --preset dev -DSTALIUM_REQUIRE_NATIVE=ON` and `cmake --build --preset dev --parallel 5` | Configured and built |
+| `ctest --preset dev --output-on-failure --parallel 5` | 56/56 passed |
+| `cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON` and `cmake --build --preset release --parallel 4` | Configured and built |
+| `ctest --preset release --output-on-failure --parallel 5` | 56/56 passed |
+| `ctest --test-dir /tmp/stalium-no-sdk-final --output-on-failure --parallel 4` with `STALIUM_ENABLE_LLVM=OFF` and `STALIUM_NATIVE_CLANG=OFF` | 52/52 passed |
+| `cmake --build --preset dev --target format-check` | Passed |
+| `cmake --build --preset dev --target lint` | Clang-tidy 21.1.6 fails with `missing '(' after '__has_feature'` on the default macOS 26.5 SDK |
+| `cmake --build /tmp/stalium-lint-sdk15 --target lint` with the macOS 15.4 SDK | Failed. The older libc++ headers lack the floating-point `std::from_chars` overloads used by the compiler |
+| `build/dev/compiler/staliumc build examples/native_features.stl -o /tmp/stalium-native-acceptance` followed by `/tmp/stalium-native-acceptance` | ARM64 Mach-O executable printed `57` |
+
+The example's LLVM IR also compiled to x86-64 Windows COFF and Linux ELF
+relocatable objects. Windows and Linux linking and execution of this batch
+remain unverified. The public preview ZIPs predate this work.
+
+Arrays are fixed length. Map and Set use linear lookup with typed key
+equality. By-reference capture, native static fields, general constructor
+flow analysis, dependent associated-type projections, and further match
+subject types remain open.
+
+[Integrated example](examples/native_features.stl) · [Native tests](tests/native.cmake) · [English guide](docs/LANGUAGE_GUIDE.md) · [Chinese guide](docs/LANGUAGE_GUIDE.zh-CN.md)
+
 ## Cross-platform binary downloads
 
 ST-095 installs the portable compiler and its runtime into a distribution

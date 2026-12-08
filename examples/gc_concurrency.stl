@@ -1,0 +1,21 @@
+class Counter { value: Int = 42 }
+
+fn preserve(counter: Counter) -> Int {
+    for (index in 0..500) { const temporary = [index] }
+    return counter.value
+}
+
+fn double(value: Int) -> Int { return value * 2 }
+fn runGroup(group: TaskGroup) -> Int {
+    const child = spawnTask(group, double, 21)
+    return joinTask(group, child).value
+}
+
+async fn main() {
+    const counter = Counter()
+    println(withTaskGroup((group: TaskGroup) => preserve(counter)))
+    println(withTaskGroup(runGroup))
+    const thread = startThread(double, 21)
+    println(joinThread(thread).value)
+    println(await asyncSleep(1))
+}

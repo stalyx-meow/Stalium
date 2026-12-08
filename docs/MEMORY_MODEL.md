@@ -38,8 +38,8 @@ Finalizers are restricted, nondeterministic, and unsuitable for critical resourc
 
 ## Managed native arrays and Class instances
 
-Dynamic `Array<Int>` and supported Class instances in generated programs use
-a single-threaded nonmoving collector with young and old generations. At
+Dynamic arrays, classes, tables and closure environments in generated
+programs use a generational collector. Each context has one mutator. At
 allocation safepoints the collector scans explicit root slots registered by
 compiler-generated frames. The compiler
 publishes temporary results before another allocation and removes frames
@@ -54,11 +54,23 @@ those offsets, so cycles become reclaimable when they lose their last root.
 During construction, reference slots initially hold null and the compiler
 roots the object while the constructor initializes its fields.
 
-Survivors promote in place after their first collection. Young collections
+Survivors are copied and promoted at their first collection. Young collections
 trace young allocations from roots and remembered old objects. The compiler
 emits a write barrier after managed field stores to remember an old receiver.
-Periodic full collections reclaim unreachable objects in both generations.
-LLVM emits native stack maps describing the root frames at allocation sites.
-The current collector uses registered frames for tracing. Nested algebraic
-values in locals and temporaries publish a root slot per managed leaf.
-Moving collection and concurrent old-generation collection remain M8 work.
+Roots, heap edges and cached task results are rewritten before the mutator
+resumes. Generated code reloads managed leaves from root slots across
+safepoints. LLVM stack maps describe the frames at allocation sites, and the
+runtime traces the registered slots directly. Nested algebraic values publish
+one root slot per managed leaf.
+
+For periodic old-generation collection, a safepoint snapshots precise roots
+and heap edges. The runtime marks the immutable graph on a background
+thread while generated code resumes. At a later safepoint it detaches dead
+storage for background reclamation. Snapshots retain objects that become
+unreachable afterward until a later cycle. Snapshot preparation visits the
+heap on the mutator thread. Automatic collections use a fixed allocation
+cadence, and each context runs at most one old collection phase at a time.
+Explicit full collection waits
+for snapshot work and collects synchronously. Legacy v1 contexts and frames
+with immutable roots keep nonmoving behavior. Exposing raw managed pointers
+to foreign code would require a separate pinning or handle contract.

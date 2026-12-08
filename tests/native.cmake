@@ -1,11 +1,35 @@
 set(work "${CMAKE_CURRENT_BINARY_DIR}/native-cli")
 file(MAKE_DIRECTORY "${work}")
+if(WIN32)
+  set(executable "${work}/compiled app.exe")
+  set(newline_hex "0d0a")
+else()
+  set(executable "${work}/compiled app")
+  set(newline_hex "0a")
+endif()
 
 function(expect command program status output diagnostic)
   execute_process(COMMAND "${COMPILER}" "${command}" "${work}/${program}.stl" ${ARGN}
     WORKING_DIRECTORY "${work}" RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err)
   if(NOT result STREQUAL status OR NOT out MATCHES "${output}" OR NOT err MATCHES "${diagnostic}")
     message(FATAL_ERROR "${command} ${program}: exit ${result}, stdout=[${out}], stderr=[${err}]")
+  endif()
+endfunction()
+
+function(expect_trap program)
+  execute_process(COMMAND "${COMPILER}" run "${work}/${program}.stl"
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if(WIN32)
+    expect(build "${program}" 0 "^$" "^$" -o "${work}/trap.exe")
+    execute_process(COMMAND "${work}/trap.exe" RESULT_VARIABLE direct_status)
+    if(direct_status STREQUAL "0" OR NOT status STREQUAL direct_status)
+      message(FATAL_ERROR "${program}: run returned ${status}, direct execution returned ${direct_status}")
+    endif()
+  elseif(NOT status MATCHES "^1[0-9][0-9]$")
+    message(FATAL_ERROR "${program}: expected signal exit, received ${status}")
+  endif()
+  if(NOT output STREQUAL "" OR NOT error STREQUAL "")
+    message(FATAL_ERROR "${program}: unexpected stdout=[${output}], stderr=[${error}]")
   endif()
 endfunction()
 
@@ -59,6 +83,97 @@ fn main() {
 }
 ]=])
 expect(run managed-class 0 "^42\n1\nfalse\n7\n$" "^$")
+
+file(WRITE "${work}/inherited-dispatch.stl" [=[
+interface Reader { fn read() -> Int }
+interface Twice : Reader { fn twice() -> Int { return this.read() * 2 } }
+class Derived : Base, Twice {
+    two: Int = 2
+    init(value: Int) { super(value) }
+    fn read() -> Int { return super.read() + this.two }
+}
+class Base : Reader {
+    protected data: Int[]
+    init(value: Int) { this.data = [value] }
+    fn read() -> Int { return this.data[0] }
+}
+fn throughBase(value: Base) -> Int { return value.read() }
+fn throughInterface(value: Reader) -> Int { return value.read() }
+fn churn() { for (index in 0..180) { const garbage = Base(index) } }
+fn main() {
+    const item: Derived = Derived(40)
+    const iface: Twice = item
+    const base: Base = item
+    churn()
+    println(throughBase(item))
+    println(throughInterface(item))
+    println(iface.twice())
+    println(base is Derived)
+    println(base is Twice)
+    const absent: Reader? = null
+    println(absent is Reader)
+}
+]=])
+expect(run inherited-dispatch 0 "^42\n42\n84\ntrue\ntrue\nfalse\n$" "^$")
+
+file(WRITE "${work}/generic-inherited-dispatch.stl" [=[
+interface Inspect<T> {
+    fn read() -> T
+    fn value() -> T { return this.read() }
+}
+class Child<T> : GenericBase<T> {
+    value: T
+    init(value: T) { super(value); this.value = value }
+    fn read() -> T { return this.value }
+}
+class GenericBase<T> : Inspect<T> {
+    protected base: T
+    init(value: T) { this.base = value }
+    fn read() -> T { return this.base }
+}
+fn asBase(value: GenericBase<Int>) -> Int { return value.read() }
+fn asInterface(value: Inspect<Int>) -> Int { return value.value() }
+fn bounded<T: Inspect<Int>>(value: T) -> Int { return value.read() }
+fn main() {
+    const a = Child(42)
+    const b: Inspect<String> = Child("label")
+    println(asBase(a))
+    println(asInterface(a))
+    println(bounded(a))
+    println(b.value())
+}
+]=])
+expect(run generic-inherited-dispatch 0 "^42\n42\n42\nlabel\n$" "^$")
+
+file(WRITE "${work}/variant-dispatch.stl" [=[
+class Animal { fn speak() -> Int { return 1 } }
+class Dog : Animal { fn speak() -> Int { return 42 } }
+interface Source<out T> { fn next() -> T }
+class DogSource : Source<Dog> { fn next() -> Dog { return Dog() } }
+interface Sink<in T> { fn consume(value: T) -> Int }
+class AnimalSink : Sink<Animal> { fn consume(value: Animal) -> Int { return value.speak() } }
+fn main() {
+    const source: Source<Animal> = DogSource()
+    const sink: Sink<Dog> = AnimalSink()
+    println(source.next().speak())
+    println(sink.consume(Dog()))
+}
+]=])
+expect(run variant-dispatch 0 "^42\n42\n$" "^$")
+
+file(WRITE "${work}/late-base-initialization.stl" [=[
+class Base {}
+class Derived : Base { init() { println(1); super() } }
+fn main() { const item = Derived() }
+]=])
+expect(check late-base-initialization 1 "^$" "super.*must be the first statement")
+
+file(WRITE "${work}/missing-base-initialization.stl" [=[
+class Base { data: Int; init(value: Int) { this.data = value } }
+class Derived : Base {}
+fn main() { const item = Derived() }
+]=])
+expect(build missing-base-initialization 1 "^$" "implicit base initialization without an accessible zero-argument base constructor")
 
 file(WRITE "${work}/safe-class-field.stl" [=[
 class Cell {
@@ -128,8 +243,8 @@ fn main() { link: Link = Link(); println(link.data) }
 ]=])
 expect(build constructor-initialization-escape 1 "^$" "native code generation does not support class construction")
 
-expect(build valid 0 "^$" "^$" -o "${work}/compiled app")
-execute_process(COMMAND "${work}/compiled app" RESULT_VARIABLE result OUTPUT_VARIABLE out)
+expect(build valid 0 "^$" "^$" -o "${executable}")
+execute_process(COMMAND "${executable}" RESULT_VARIABLE result OUTPUT_VARIABLE out)
 if(NOT result STREQUAL "0" OR NOT out STREQUAL "hello\n13\n")
   message(FATAL_ERROR "Generated executable returned ${result} and emitted [${out}]")
 endif()
@@ -138,8 +253,8 @@ file(WRITE "${work}/exit.stl" "fn main() -> Int { return 7 }\n")
 expect(run exit 7 "^$" "^$")
 file(WRITE "${work}/unknown.stl" "fn main() { println(missing) }\n")
 expect(check unknown 1 "^$" "unknown.stl:1:21: error: unknown name")
-expect(build unknown 1 "^$" "unknown name" -o "${work}/compiled app")
-execute_process(COMMAND "${work}/compiled app" RESULT_VARIABLE result OUTPUT_VARIABLE out)
+expect(build unknown 1 "^$" "unknown name" -o "${executable}")
+execute_process(COMMAND "${executable}" RESULT_VARIABLE result OUTPUT_VARIABLE out)
 if(NOT result STREQUAL "0" OR NOT out STREQUAL "hello\n13\n")
   message(FATAL_ERROR "Failed build did not preserve the executable")
 endif()
@@ -194,13 +309,13 @@ fn main() {
 }
 ]=])
 expect(run literals 0 "^🙂\n6.25\n$" "^$")
-file(WRITE "${work}/nul.stl" [=[
+file(WRITE "${work}/embedded-zero.stl" [=[
 fn main() { println("A\0B"); println("é\u{1F642}") }
 ]=])
-execute_process(COMMAND "${COMPILER}" run "${work}/nul.stl"
-  RESULT_VARIABLE result OUTPUT_FILE "${work}/nul.out" ERROR_VARIABLE err)
-file(READ "${work}/nul.out" bytes HEX)
-if(NOT result STREQUAL "0" OR NOT bytes STREQUAL "4100420ac3a9f09f99820a" OR NOT err STREQUAL "")
+execute_process(COMMAND "${COMPILER}" run "${work}/embedded-zero.stl"
+  RESULT_VARIABLE result OUTPUT_FILE "${work}/embedded-zero.out" ERROR_VARIABLE err)
+file(READ "${work}/embedded-zero.out" bytes HEX)
+if(NOT result STREQUAL "0" OR NOT bytes STREQUAL "410042${newline_hex}c3a9f09f9982${newline_hex}" OR NOT err STREQUAL "")
   message(FATAL_ERROR "Embedded-zero run: exit=${result}, bytes=${bytes}, stderr=[${err}]")
 endif()
 file(WRITE "${work}/mixed.stl" "fn main() { println(1 + 2.0) }\n")
@@ -282,6 +397,7 @@ fn main() {
 }
 ]=])
 expect(check collection-types 0 "^$" "^$")
+expect(run collection-types 0 "^$" "^$")
 
 file(WRITE "${work}/collection-assign.stl" [=[
 fn main() {
@@ -290,11 +406,12 @@ fn main() {
     values[0] = 3
     values[1] += 2
     scores["a"] = 4
+    scores["new"] = 5
+    println(values[0] + values[1] + scores["a"] + scores["new"])
 }
 ]=])
 expect(check collection-assign 0 "^$" "^$")
-expect(build collection-assign 1 "^$" "native code generation does not support indexed assignment"
-  -o "${work}/collection-assign-app")
+expect(run collection-assign 0 "^16\n$" "^$")
 
 file(WRITE "${work}/contextual-collection-assign.stl" [=[
 fn assign(lookup: Map<UInt8, Int[]>, strings: Array<String?>) {
@@ -303,6 +420,87 @@ fn assign(lookup: Map<UInt8, Int[]>, strings: Array<String?>) {
 }
 ]=])
 expect(check contextual-collection-assign 0 "^$" "^$")
+
+file(WRITE "${work}/typed-collection-mutation.stl" [=[
+class Holder { value: Int; init(value: Int) { this.value = value } }
+enum Key { One(String), Two }
+fn fresh() -> Int[] { return [0] }
+fn target(values: Int[]) -> Int[] { println("target"); return values }
+fn index() -> Int { println("index"); return 0 }
+fn promote() {
+    for (i in 0..200) { const unused = [i] }
+}
+fn main() {
+    const first = fresh()
+    first[0] = 7
+    println(fresh()[0])
+    target(first)[index()] += 2
+    println(first[0])
+    const values: Array<Holder> = [Holder(1)]
+    const map: Map<Key, Option<Holder>> = {Key.One("a"): Some(Holder(2))}
+    const flags = Set {Key.One("a"), Key.One("a"), Key.Two}
+    const strings: Array<String?> = [null]
+    strings[0] ??= "filled"
+    println(strings[0] ?? "missing")
+    println(flags.length)
+    println(flags.contains(Key.One("a")))
+    promote()
+    values[0] = Holder(20)
+    map[Key.One("a")] = Some(Holder(22))
+    promote()
+    for (holder in values) { println(holder.value + map[Key.One("a")].value.value) }
+}
+]=])
+expect(run typed-collection-mutation 0 "^0\ntarget\nindex\n9\nfilled\n2\ntrue\n42\n$" "^$")
+
+file(WRITE "${work}/collection-nullable-await.stl" [=[
+async fn produce() -> Int { return 42 }
+async fn main() {
+    const values: UInt8[]? = [1, 2]
+    println(values?.length.value)
+    const mapping: Map<Bool, Int> = {false: 1}
+    mapping[true] = await produce()
+    println(mapping[true])
+}
+]=])
+expect(run collection-nullable-await 0 "^2\n42\n$" "^$")
+
+file(WRITE "${work}/collection-recursive-enum.stl" [=[
+enum Node { Leaf(Int), Children(Array<Node>) }
+fn main() {
+    const nodes = [Node.Leaf(42)]
+    const node = Node.Children(nodes)
+    match (node) {
+        Children(entries) => { match (entries[0]) { Leaf(value) => { println(value) }, _ => {} } },
+        _ => {}
+    }
+}
+]=])
+expect(run collection-recursive-enum 0 "^42\n$" "^$")
+
+file(WRITE "${work}/collection-closures.stl" [=[
+fn make(offset: Int) -> (Int) -> Int { return (input: Int) => input + offset }
+fn spin() { for (i in 0..240) { const garbage = make(i) } }
+fn main() {
+    const values: Array<(Int) -> Int> = [make(1)]
+    const handlers: Map<Int, (Int) -> Int> = {0: make(2)}
+    spin()
+    values[0] = make(20)
+    handlers[0] = make(22)
+    spin()
+    println(values[0](0) + handlers[0](0))
+}
+]=])
+expect(run collection-closures 0 "^42\n$" "^$")
+
+file(WRITE "${work}/unsupported-collection-key.stl" [=[
+class Value {}
+fn main() { const table: Map<Value, Int> = {}; println(table.length) }
+]=])
+expect(build unsupported-collection-key 1 "^$" "native code generation does not support type 'Map<Value, Int>'")
+
+file(WRITE "${work}/collection-write-bounds.stl" "fn main() { const values = [1]; values[-1] = 2 }\n")
+expect_trap(collection-write-bounds)
 
 file(WRITE "${work}/wrong-array-assignment.stl" "fn main() { const a = [1]; a[0] = true }\n")
 expect(check wrong-array-assignment 1 "^$" "indexed assignment type: expected Int, found Bool")
@@ -321,11 +519,7 @@ file(WRITE "${work}/shift.stl" "fn main() { println(-16 >> 2); println(2 + 3 << 
 expect(run shift 0 "^-4\n10\n$" "^$")
 foreach(index IN ITEMS -1 1)
   file(WRITE "${work}/bounds.stl" "fn main() { println([1][${index}]) }\n")
-  execute_process(COMMAND "${COMPILER}" run "${work}/bounds.stl"
-    RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-  if(NOT trap_status MATCHES "^1[0-9][0-9]$" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
-    message(FATAL_ERROR "Array bounds failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
-  endif()
+  expect_trap(bounds)
 endforeach()
 file(WRITE "${work}/foreach.stl" [=[
 fn input() -> Int[] {
@@ -441,11 +635,7 @@ expect(check set-element 1 "^$" "set element type")
 file(WRITE "${work}/missing-map-key.stl" [=[
 fn main() { const table = {"one": 1}; println(table["two"]) }
 ]=])
-execute_process(COMMAND "${COMPILER}" run "${work}/missing-map-key.stl"
-  RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-if(NOT trap_status MATCHES "^1[0-9][0-9]$" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
-  message(FATAL_ERROR "Map missing-key failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
-endif()
+expect_trap(missing-map-key)
 file(WRITE "${work}/algebraic.stl" [=[
 fn parseNumber(ok: Bool) -> Result<Int, String> {
     if (ok) { return Ok(41) }
@@ -712,6 +902,38 @@ async fn main() -> Int {
 ]=])
 expect(run gc-await 0 "^80\n7\n$" "^$")
 
+file(WRITE "${work}/gc-relocation.stl" [=[
+class Box { value: Int; init(value: Int) { this.value = value } }
+enum Packet { Wrapped(Box), Empty }
+fn churn() -> Int {
+    for (index in 0..64) { Box(index) }
+    return 0
+}
+fn read(packet: Packet, ignored: Int) -> Int {
+    match (packet) {
+        Packet.Wrapped(box) => { return box.value }
+        Packet.Empty => { return 0 }
+    }
+}
+async fn cached() -> Packet { return Packet.Wrapped(Box(34)) }
+async fn suspend() -> Int { return churn() }
+async fn main() {
+    const stored: Packet = Packet.Wrapped(Box(10))
+    const values: Box[] = [Box(churn() + 12), Box(0)]
+    const map: Map<Int, Box> = { 1: Box(churn() + 14) }
+    println(read(Packet.Wrapped(Box(42)), churn()))
+    println(values[churn()].value)
+    println(map[churn() + 1].value)
+    println(read(stored, churn()))
+    const task = cached()
+    println(read(await task, 0))
+    println(await suspend())
+    println(read(await task, 0))
+    println(read(Packet.Wrapped(Box(56)), await suspend()))
+}
+]=])
+expect(run gc-relocation 0 "^42\n12\n14\n10\n34\n0\n34\n56\n$" "^$")
+
 file(WRITE "${work}/suspendable-task.stl" [=[
 fn array(value: Int) -> Int[] { return [value] }
 async fn descend(level: Int) -> Int {
@@ -735,7 +957,7 @@ async fn main() -> Int {
     return 0
 }
 ]=])
-expect(llvm suspendable-task 0 "= call ptr @stalium_runtime_v1_task_create_typed" "^$")
+expect(llvm suspendable-task 0 "= call ptr @stalium_runtime_v1_task_create_relocatable" "^$")
 expect(run suspendable-task 0 "^20000\n42\n$" "^$")
 
 file(WRITE "${work}/match.stl" [=[
@@ -823,11 +1045,7 @@ file(WRITE "${work}/negative-exponent.stl" [=[
 fn power(base: Int, exp: Int) -> Int { return base ** exp }
 fn main() { println(power(2, -1)) }
 ]=])
-execute_process(COMMAND "${COMPILER}" run "${work}/negative-exponent.stl"
-  RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-if(NOT trap_status MATCHES "^1[0-9][0-9]$" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
-  message(FATAL_ERROR "Negative exponent failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
-endif()
+expect_trap(negative-exponent)
 
 file(WRITE "${work}/ranges.stl" [=[
 fn start() -> Int { println("start"); return 0 }
@@ -1253,15 +1471,14 @@ fn main() {
 ]=])
 expect(run generic-class-native 0 "^42\ngeneric class\n7\ngeneric static\n$" "^$")
 
-file(WRITE "${work}/generic-class-unsupported-layout.stl" [=[
+file(WRITE "${work}/generic-class-array-layout.stl" [=[
 class Box<T> {
     value: T
     init(value: T) { this.value = value }
 }
-fn main() { const box = Box(["unsupported array"]) }
+fn main() { const box = Box(["supported array"]); println(box.value[0]) }
 ]=])
-expect(check generic-class-unsupported-layout 0 "^$" "^$")
-expect(build generic-class-unsupported-layout 1 "^$" "native code generation does not support type")
+expect(run generic-class-array-layout 0 "^supported array\n$" "^$")
 
 file(WRITE "${work}/defer-native.stl" [=[
 fn early() -> Int {
@@ -1415,5 +1632,137 @@ fn main() {
 }
 ]=])
 expect(run generic-aggregate-field 0 "^42\n$" "^$")
-expect(llvm generic-aggregate-field 0 "getelementptr [(]%st[.]class[0-9]+, ptr null, i32 0, i32 0, i32 1, i32 1[)]" "^$")
+expect(llvm generic-aggregate-field 0 "getelementptr [(]%st[.]class[0-9]+, ptr null, i32 0, i32 1, i32 1, i32 1[)]" "^$")
 expect(llvm generic-aggregate-field 0 "call void @stalium_runtime_v1_gc_write_barrier[(]ptr %runtime" "^$")
+
+include("${CMAKE_CURRENT_LIST_DIR}/native_patterns.cmake")
+
+include("${CMAKE_CURRENT_LIST_DIR}/native_closures.cmake")
+
+file(WRITE "${work}/constructor-dispatch.stl" [=[
+class Base {
+    init() { println(this.read()) }
+    fn read() -> Int { return 1 }
+}
+class Child : Base {
+    values: Int[] = [42]
+    init() { super() }
+    fn read() -> Int { return this.values[0] }
+}
+fn main() { const child = Child(); println(child.read()) }
+]=])
+expect(run constructor-dispatch 0 "^1\n42\n$" "^$")
+
+file(WRITE "${work}/dispatch-defaults.stl" [=[
+class Base {
+    protected fn baseValue() -> Int { return 40 }
+    fn id(value: Int = this.baseValue(), offset: Int = value + 1) -> Int {
+        return offset
+    }
+}
+class Child : Base {
+    protected fn baseValue() -> Int { return 41 }
+    fn id(value: Int, offset: Int) -> Int { return offset }
+}
+interface Reader<T> { fn read<U>(value: T, other: U, n: Int = 42) -> Int }
+class Concrete : Reader<Int> {
+    fn read<U>(value: Int, other: U, n: Int) -> Int { return value + n }
+}
+async fn defaultValue() -> Int { return 42 }
+interface AsyncReader { async fn read(value: Int = await defaultValue()) -> Int }
+class AsyncConcrete : AsyncReader { async fn read(value: Int) -> Int { return value } }
+fn through(value: Base) -> Int { return value.id() }
+async fn main() {
+    println(through(Child()))
+    const reader: Reader<Int> = Concrete()
+    println(reader.read(0, "text"))
+    const future: AsyncReader = AsyncConcrete()
+    println(await future.read())
+}
+]=])
+expect(run dispatch-defaults 0 "^42\n42\n42\n$" "^$")
+
+file(WRITE "${work}/dispatch-class-overload.stl" [=[
+class Animal {}
+class Dog : Animal {}
+class Base {
+    fn dine(meal: Animal) -> Int { return 13 }
+    fn dine(meal: Dog) -> Int { return 42 }
+}
+class Derived : Base {
+    fn dine(meal: Animal) -> Int { return 35 }
+    fn dine(meal: Dog) -> Int { return 60 }
+}
+fn main() { const value: Base = Derived(); println(value.dine(Dog())) }
+]=])
+expect(run dispatch-class-overload 0 "^60\n$" "^$")
+
+file(WRITE "${work}/dispatch-overload.stl" [=[
+class Animal {}
+class Dog : Animal {}
+interface Eater<in T> { fn dine(meal: T) -> Int }
+class Host : Eater<Animal> {
+    fn dine(meal: Animal) -> Int { return 42 }
+    fn dine(meal: Dog) -> Int { return 13 }
+}
+fn through(host: Eater<Dog>) -> Int { return host.dine(Dog()) }
+fn main() { println(through(Host())) }
+]=])
+expect(run dispatch-overload 0 "^42\n$" "^$")
+
+file(WRITE "${work}/dispatch-async-variant.stl" [=[
+class Base { fn value() -> Int { return 1 } }
+class Child : Base { fn value() -> Int { return 42 } }
+interface Factory<out T> { async fn get() -> T }
+class Source : Factory<Child> { async fn get() -> Child { return Child() } }
+async fn main() {
+    const source: Factory<Base> = Source()
+    const item = await source.get()
+    println(item.value())
+}
+]=])
+expect(run dispatch-async-variant 0 "^42\n$" "^$")
+
+file(WRITE "${work}/dispatch-interface-dual.stl" [=[
+class Animal {}
+class Dog : Animal {}
+interface AnimalEater { fn dine(meal: Animal) -> Int }
+interface DogEater { fn dine(meal: Dog) -> Int }
+class Host : AnimalEater, DogEater {
+    fn dine(meal: Animal) -> Int { return 1 }
+    fn dine(meal: Dog) -> Int { return 42 }
+}
+fn main() { const object: DogEater = Host(); println(object.dine(Dog())) }
+]=])
+expect(run dispatch-interface-dual 0 "^42\n$" "^$")
+
+file(WRITE "${work}/dispatch-interface-dual-variant.stl" [=[
+class Animal {}
+class Dog : Animal {}
+interface Eater<in T> { fn dine(meal: T) -> Int }
+interface Other { fn dine(meal: Dog) -> Int }
+class Host : Other, Eater<Animal> {
+    fn dine(meal: Dog) -> Int { return 1 }
+    fn dine(meal: Animal) -> Int { return 42 }
+}
+fn main() { const object: Eater<Dog> = Host(); println(object.dine(Dog())) }
+]=])
+expect(run dispatch-interface-dual-variant 0 "^42\n$" "^$")
+
+file(WRITE "${work}/dispatch-sibling-interface.stl" [=[
+class Animal {}
+class Dog : Animal {}
+interface Eater<in T> { fn dine(meal: T) -> Int }
+interface AnimalHost : Eater<Animal> {}
+interface DogHost : Eater<Dog> {}
+class Host : AnimalHost, DogHost {
+    fn dine(meal: Animal) -> Int { return 1 }
+    fn dine(meal: Dog) -> Int { return 42 }
+}
+fn main() { const object: Eater<Dog> = Host(); println(object.dine(Dog())) }
+]=])
+expect(run dispatch-sibling-interface 0 "^42\n$" "^$")
+
+configure_file("${CMAKE_CURRENT_LIST_DIR}/../examples/native_features.stl"
+  "${work}/native-features.stl" COPYONLY)
+expect(run native-features 0 "^57\n$" "^$")

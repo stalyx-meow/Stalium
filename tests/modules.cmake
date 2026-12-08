@@ -230,10 +230,13 @@ fn read(value: Measure) -> Int { return value.value() }
 fn main() {
     const gauge = Gauge(4)
     const reading = read(gauge) + gauge.adjusted(3) + Gauge.zero()
+    println(reading)
 }
 ]=])
 expect(check nominal-operations 0 "^$" "^$")
-expect(build nominal-operations 1 "^$" "native code generation does not support class construction")
+if(NATIVE)
+  expect(run nominal-operations 0 "^11\n$" "^$")
+endif()
 
 file(WRITE "${root}/nominal-operation-private.stl" [=[
 class Hidden { private value: Int }

@@ -8,6 +8,8 @@ struct Context;
 struct ObjectPayload;
 struct StringIntMap;
 struct StringSet;
+struct ManagedTable;
+using CollectionEqual = bool (*)(const void *, const void *) noexcept;
 struct IntTask;
 using IntTaskBody = std::int64_t (*)(Context *, const std::int64_t *) noexcept;
 // A step returns its pending dependency or writes its result and returns null.
@@ -20,16 +22,37 @@ using TaskStep = IntTask *(*)(Context *, void *, const void **, void *) noexcept
 // and stays valid until destruction. Word zero contains the element count.
 extern "C" {
 [[nodiscard]] Context *stalium_runtime_v1_create() noexcept;
+// Compiler-generated code must use the relocatable frame and task interfaces.
+[[nodiscard]] Context *stalium_runtime_v1_create_moving() noexcept;
 void stalium_runtime_v1_destroy(Context *context) noexcept;
 [[nodiscard]] std::int64_t *stalium_runtime_v1_int_array(Context *context,
                                                          std::int64_t count) noexcept;
 // Registered slots must remain readable until a matching LIFO pop.
 [[nodiscard]] std::int32_t stalium_runtime_v1_gc_push(Context *context, const void *const *slots,
                                                       std::int64_t count) noexcept;
+// At each safepoint the collector may replace references in the writable slots.
+[[nodiscard]] std::int32_t stalium_runtime_v1_gc_push_moving(Context *context, const void **slots,
+                                                             std::int64_t count) noexcept;
 void stalium_runtime_v1_gc_pop(Context *context) noexcept;
 // Collection starts before allocation. Publish a returned pointer before another safepoint.
 [[nodiscard]] std::int64_t *stalium_runtime_v1_gc_int_array(Context *context,
                                                             std::int64_t count) noexcept;
+// The array starts with its count, then elements with the compiler-provided stride.
+[[nodiscard]] void *stalium_runtime_v1_gc_array(Context *context, std::int64_t count,
+                                                std::int64_t stride, const std::int64_t *offsets,
+                                                std::int64_t offsetCount) noexcept;
+// Tables copy key/value bytes. A zero value size represents a Set.
+[[nodiscard]] ManagedTable *stalium_runtime_v1_gc_table(Context *context, std::int64_t keySize,
+                                                        std::int64_t valueSize,
+                                                        const std::int64_t *valueOffsets,
+                                                        std::int64_t offsetCount,
+                                                        CollectionEqual equal) noexcept;
+[[nodiscard]] std::int32_t stalium_runtime_v1_table_put(Context *context, ManagedTable *table,
+                                                        const void *key,
+                                                        const void *value) noexcept;
+[[nodiscard]] const void *stalium_runtime_v1_table_find(const ManagedTable *table,
+                                                        const void *key) noexcept;
+[[nodiscard]] std::int64_t stalium_runtime_v1_table_length(const ManagedTable *table) noexcept;
 // Offsets identify pointer fields in increasing order. The immutable metadata
 // must outlive the returned managed storage.
 [[nodiscard]] ObjectPayload *stalium_runtime_v1_gc_object(Context *context, std::int64_t size,
@@ -53,6 +76,10 @@ void stalium_runtime_v1_gc_write_barrier(Context *context, const ObjectPayload *
                                                             std::int64_t rootCount,
                                                             std::int64_t resultSize,
                                                             std::int64_t resultRoots) noexcept;
+// The final root slots correspond to the result's managed field offsets.
+[[nodiscard]] IntTask *stalium_runtime_v1_task_create_relocatable(
+    Context *context, TaskStep step, std::int64_t frameSize, std::int64_t rootCount,
+    std::int64_t resultSize, const std::int64_t *resultOffsets, std::int64_t resultRoots) noexcept;
 [[nodiscard]] void *stalium_runtime_v1_task_frame(IntTask *task) noexcept;
 [[nodiscard]] const void **stalium_runtime_v1_task_roots(IntTask *task) noexcept;
 [[nodiscard]] const void *stalium_runtime_v1_task_typed_result(Context *context,

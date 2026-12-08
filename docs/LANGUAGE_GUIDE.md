@@ -17,7 +17,8 @@ This manual covers the Stalium 0.1 compiler, from a first program to modules and
 ## Getting started
 
 The 0.1.0 preview includes prebuilt packages for macOS ARM64, Linux x86-64,
-and Windows x64. Use the preview tag for the source-build instructions below.
+and Windows x64. Build the current source to run the native collections,
+dynamic dispatch, closures, and pattern matching described in this guide.
 [Downloads and checksums](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [Preview source](https://github.com/stalyx-meow/Stalium/tree/v0.1.0-preview.1)
 
 Build from the repository root with a C++20 compiler, CMake 3.25 or later, and Ninja. Native builds use host Clang to compile LLVM IR and link the runtime. Enable the LLVM 21.1 SDK only if you want in-process object emission. CMake fetches the pinned GoogleTest source for the Release preset. [Build and offline dependency instructions](../cmake/README.md)
@@ -101,12 +102,12 @@ fn main() {
 }
 ```
 
-This prints `10`. `0..3` visits `0`, `1` and `2`. `0..=3` also visits `3`. Range bounds are evaluated once in source order. The compiler infers the generic argument of `identity` from the expected function type. Ordinary generic calls can infer type arguments from their call arguments. The conditional expression `ready ? first : second` evaluates only the selected operand. Leave whitespace before the conditional `?`. Attach the postfix Result propagation operator directly, as in `operation()?`.
+This prints `10`. `0..3` visits `0`, `1` and `2`. `0..=3` also visits `3`. Range bounds are evaluated once in source order. The compiler infers the generic argument of `identity` from the expected function type. Ordinary generic calls can infer type arguments from their call arguments. A lambda such as `(value: Int) => value + offset` captures `offset` by value when created. Captured objects and collections retain reference semantics. A closure can be passed to another function or returned. The conditional expression `ready ? first : second` evaluates only the selected operand. Leave whitespace before the conditional `?`. Attach the postfix Result propagation operator directly, as in `operation()?`.
 
 <a id="collections-and-nullability"></a>
 ## Collections and nullability
 
-`T[]` is an alias for the syntax `Array<T>`. The current native collection layouts are `Array<Int>`, `Map<String, Int>`, and `Set<String>`. Empty literals need a contextual type, such as `const empty: Int[] = []`. The checker handles additional collection types and indexed assignments. Native indexed writes and general collection layouts remain in development.
+`T[]` is an alias for `Array<T>`. Arrays and Map values support types with a native storage layout, including nested collections and managed objects. Map keys and Set elements support scalars, strings, and algebraic values with equatable payloads. Empty literals need a contextual type, such as `const empty: Int[] = []`.
 
 ```stalium
 fn main() {
@@ -122,7 +123,7 @@ fn main() {
 }
 ```
 
-The output is `10`, `3`, and `unnamed` on separate lines. An array starts at index zero. `for (item in items)` traverses it in order after evaluating the array expression once. A negative or out-of-range index traps. A Map lookup also traps if the key is absent. Repeated Map keys keep the last value, while repeated Set elements collapse to one element. String keys use byte equality.
+The output is `10`, `3`, and `unnamed` on separate lines. An array starts at index zero. `for (item in items)` traverses it in order after evaluating the array expression once. A negative or out-of-range index traps. `items[0] = 4` writes an element. `prices["tea"] += 1` reads and updates an existing entry, and `prices["water"] = 2` inserts a new entry. A Map lookup or compound assignment traps if the key is absent. A `const` collection binding still permits writes through its reference. Repeated Map keys keep the last value, while repeated Set elements collapse to one element. String keys use byte equality.
 
 A nullable reference like `String?` can contain its ordinary value or `null`. Bare `null` needs an expected type. `??` evaluates its fallback only when the left operand is null. `receiver?.member` evaluates the receiver once and skips the member access for a null receiver. A reference member yields a nullable reference, while a value member yields `Option<T>`. For example, `items?.length` on `Int[]?` yields `Option<Int>`.
 
@@ -150,11 +151,15 @@ fn main() {
 }
 ```
 
-This prints `42`. Native class layouts support concrete classes and eligible generic instantiations. Fields have explicit types. Give each field an initializer or assign it in the constructor before using the object. Native inherited layouts and interface dispatch remain in development.
+This prints `42`. Native class layouts support concrete classes and eligible generic instantiations. Fields have explicit types. Give each field an initializer or assign it in the constructor before using the object. Derived classes retain the fields of their base. Calls through base-class and interface references select the concrete implementation. Use `super.method()` to call the base implementation directly. A derived constructor can start with `super(arguments)` to initialize the base.
 
-`match` evaluates its subject once. A match over `Bool`, an enum, `Option` or `Result` must cover all cases. Payload names are scoped to the matching arm. Use `_` to ignore a payload or to cover the remaining cases. The current native compiler supports flat case patterns.
+During base initialization, calls on `this` dispatch within the base currently being initialized. Omitted arguments take their defaults from the declaration selected by the receiver's static type, then the call dispatches with those values.
+
+`match` evaluates its subject once. A match over `Bool`, an enum, `Option` or `Result` must cover all cases. Payload names are scoped to the matching arm. Use `_` to ignore a payload or to cover the remaining cases. Constructor payloads accept nested patterns such as `Some(Ok(value))`. A guard such as `Some(value) if (value > 0)` runs after the pattern matches and exposes its bindings. A failed guard continues to the next arm. Only unguarded arms contribute to exhaustiveness.
 
 A bound such as `T: Display + Clone` requires both interfaces. Declaration-site `out T` is covariant and `in T` is contravariant. Unmarked parameters are invariant. An interface can declare `use Item` as an associated type. An implementing class supplies a definition such as `use Item = String`. The checker validates method contracts, visibility and associated types.
+
+The integrated example uses an escaped interface closure, inherited fields, indexed collection writes, and a guarded nested match. Running `build/dev/compiler/staliumc run examples/native_features.stl` prints `57`. [Source](../examples/native_features.stl)
 
 <a id="errors-and-cleanup"></a>
 ## Errors, cleanup and the C ABI
@@ -226,7 +231,22 @@ async fn main() {
 }
 ```
 
-This prints `42`. The current executor runs on one thread and resumes dependencies iteratively. It preserves managed references in pending arguments, suspended frames, and cached results. [Concurrency model](CONCURRENCY.md)
+This prints `42`. Each context resumes lazy dependencies iteratively and preserves managed references in pending arguments, suspended frames, and cached results.
+
+`withTaskGroup` opens a scope. `spawnTask(group, entry, argument)` schedules
+work on a bounded worker pool, and `joinTask(group, child)` returns an
+`Option<Int>`. The scope waits for every child before returning. A child can
+check a `cancelTasks(group)` request with `isCancelled()`. `startThread`
+creates a dedicated OS thread and `joinThread` retrieves its result. Both
+worker and thread entries use directly supplied capture-free `(Int) -> Int`
+functions so managed values stay in their own contexts.
+
+Use `await asyncReadByte(path, offset)` for one byte of a regular file or
+`await asyncSleep(milliseconds)` for a timer. Reads return `0` through `255`,
+or `-1` at EOF. Timers return `0` at expiry. Both use `-2` for invalid input,
+failure or cancellation. Synchronous code can wait on `Task<Int>` with
+`blockOn(task)`. File reads and timers run on separate services. A CPU worker
+awaiting I/O parks until completion or cancellation. [Concurrency model](CONCURRENCY.md) · [Runnable example](../examples/gc_concurrency.stl)
 
 <a id="command-line-tools"></a>
 ## Command-line tools
@@ -268,7 +288,7 @@ These operations are available directly in Stalium source.
 
 `parse` accepts the widest syntax subset. `check` also verifies types and declarations, including several features that need a native layout or lowering before they can run. Examples in this manual are runnable on the native targets unless marked otherwise.
 
-Planned work includes general collections, nested patterns, inherited and interface dispatch, native closures, exception unwinding, broader FFI, moving and concurrent GC, task groups, cancellation, threads, and standard-library modules for files, time and networking. A formatter, LSP and package manager are also on the roadmap. [Roadmap](../ROADMAP.md) · [Open issues](OPEN_ISSUES.md)
+Planned work includes explicit move and by-reference capture, exception unwinding, broader FFI, more transferable types, resumable worker callbacks, general file and socket APIs, a formatter, LSP and package management. [Roadmap](../ROADMAP.md) · [Open issues](OPEN_ISSUES.md)
 
 <a id="specifications"></a>
 ## Specifications and internals

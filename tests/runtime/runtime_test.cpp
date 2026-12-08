@@ -1,10 +1,12 @@
 #include "stalium/runtime/runtime.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
+#include <thread>
 
 namespace {
 
@@ -186,6 +188,50 @@ TEST(NativeRuntimeTest, FullCollectionsReclaimPromotedAllocations) {
     }
 }
 
+TEST(NativeRuntimeTest, TypedCollectionsTraceEachManagedValue) {
+    std::unique_ptr<Context, decltype(&stalium_runtime_v1_destroy)> context(
+        stalium_runtime_v1_create(), stalium_runtime_v1_destroy);
+    ASSERT_TRUE(context);
+    constexpr std::int64_t offsets[] = {0};
+    const auto equal = [](const void *a, const void *b) noexcept {
+        return std::memcmp(a, b, sizeof(std::int64_t)) == 0;
+    };
+    auto *array = stalium_runtime_v1_gc_array(context.get(), 2, sizeof(void *), offsets, 1);
+    auto *table = stalium_runtime_v1_gc_table(context.get(), sizeof(std::int64_t), sizeof(void *),
+                                              offsets, 1, equal);
+    ASSERT_NE(array, nullptr);
+    ASSERT_NE(table, nullptr);
+    const void *roots[] = {array, table};
+    ASSERT_EQ(stalium_runtime_v1_gc_push(context.get(), roots, 2), 1);
+    ASSERT_EQ(stalium_runtime_v1_gc_collect(context.get()), 0);
+
+    auto *first = stalium_runtime_v1_gc_int_array(context.get(), 1);
+    auto *second = stalium_runtime_v1_gc_int_array(context.get(), 1);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    first[1] = 20;
+    second[1] = 22;
+    const void *firstReference = first;
+    const void *secondReference = second;
+    std::memcpy(static_cast<std::byte *>(array) + sizeof(std::int64_t) + sizeof(void *),
+                &firstReference, sizeof(firstReference));
+    stalium_runtime_v1_gc_write_barrier(context.get(), static_cast<ObjectPayload *>(array));
+    const std::int64_t key = 7;
+    ASSERT_EQ(stalium_runtime_v1_table_put(context.get(), table, &key, &secondReference), 1);
+
+    for (int index = 0; index < 31; ++index) {
+        ASSERT_NE(stalium_runtime_v1_gc_int_array(context.get(), 1), nullptr);
+    }
+    EXPECT_EQ(first[1] + second[1], 42);
+    EXPECT_EQ(stalium_runtime_v1_table_length(table), 1);
+    const auto *stored = stalium_runtime_v1_table_find(table, &key);
+    ASSERT_NE(stored, nullptr);
+    EXPECT_EQ(std::memcmp(stored, &secondReference, sizeof(secondReference)), 0);
+    EXPECT_EQ(stalium_runtime_v1_gc_collect(context.get()), 1);
+    stalium_runtime_v1_gc_pop(context.get());
+    EXPECT_EQ(stalium_runtime_v1_gc_collect(context.get()), 4);
+}
+
 TEST(NativeRuntimeTest, SuspendedTaskKeepsRootsDuringChildExecution) {
     const auto producer = [](Context *runtime, const std::int64_t *, void *frame,
                              const void **roots, std::int64_t *result) noexcept -> IntTask * {
@@ -231,4 +277,72 @@ TEST(NativeRuntimeTest, SuspendedTaskKeepsRootsDuringChildExecution) {
     EXPECT_EQ(*result, 42);
     EXPECT_EQ(stalium_runtime_v1_task_await(context.get(), task), result);
     EXPECT_GT(stalium_runtime_v1_gc_collect(context.get()), 0);
+}
+
+TEST(NativeRuntimeTest, MovingYoungCollectionRewritesRootsAndCyclicFields) {
+    using namespace stalium::runtime;
+    std::unique_ptr<Context, decltype(&stalium_runtime_v1_destroy)> context(
+        stalium_runtime_v1_create_moving(), stalium_runtime_v1_destroy);
+    ASSERT_TRUE(context);
+    constexpr std::int64_t offsets[] = {0};
+    const void *left = stalium_runtime_v1_gc_object(context.get(), sizeof(void *), offsets, 1);
+    const void *right = stalium_runtime_v1_gc_object(context.get(), sizeof(void *), offsets, 1);
+    ASSERT_NE(left, nullptr);
+    ASSERT_NE(right, nullptr);
+    std::memcpy(const_cast<void *>(left), &right, sizeof(right));
+    std::memcpy(const_cast<void *>(right), &left, sizeof(left));
+    const void *roots[] = {left, left};
+    ASSERT_EQ(stalium_runtime_v1_gc_push_moving(context.get(), roots, 2), 1);
+    ASSERT_EQ(stalium_runtime_v1_gc_collect(context.get()), 0);
+    EXPECT_NE(roots[0], left);
+    EXPECT_EQ(roots[1], roots[0]);
+    const void *next{};
+    std::memcpy(&next, roots[0], sizeof(next));
+    ASSERT_NE(next, nullptr);
+    EXPECT_NE(next, right);
+    const void *back{};
+    std::memcpy(&back, next, sizeof(back));
+    EXPECT_EQ(back, roots[0]);
+    ASSERT_EQ(stalium_runtime_v1_gc_collect(context.get()), 0);
+    EXPECT_EQ(roots[0], back);
+    stalium_runtime_v1_gc_pop(context.get());
+    EXPECT_EQ(stalium_runtime_v1_gc_collect(context.get()), 2);
+}
+
+TEST(NativeRuntimeTest, AutomaticOldCollectionReclaimsPromotedGarbage) {
+    using namespace stalium::runtime;
+    std::unique_ptr<Context, decltype(&stalium_runtime_v1_destroy)> context(
+        stalium_runtime_v1_create_moving(), stalium_runtime_v1_destroy);
+    ASSERT_TRUE(context);
+    constexpr std::int64_t offsets[] = {0};
+    const void *holder = stalium_runtime_v1_gc_object(context.get(), sizeof(void *), offsets, 1);
+    const void *dead = stalium_runtime_v1_gc_object(context.get(), 0, nullptr, 0);
+    ASSERT_NE(holder, nullptr);
+    ASSERT_NE(dead, nullptr);
+    const void *roots[] = {holder, dead};
+    ASSERT_EQ(stalium_runtime_v1_gc_push_moving(context.get(), roots, 2), 1);
+    ASSERT_EQ(stalium_runtime_v1_gc_collect(context.get()), 0);
+    roots[1] = nullptr;
+
+    auto *child = stalium_runtime_v1_gc_int_array(context.get(), 1);
+    ASSERT_NE(child, nullptr);
+    child[1] = 42;
+    std::memcpy(const_cast<void *>(roots[0]), &child, sizeof(child));
+    stalium_runtime_v1_gc_write_barrier(context.get(),
+                                        static_cast<const ObjectPayload *>(roots[0]));
+    // Leave the same number of uncollected filler arrays regardless of old-mark timing.
+    for (int index = 1; index < 32 * 20; ++index) {
+        ASSERT_NE(stalium_runtime_v1_gc_int_array(context.get(), 0), nullptr);
+        if (index % 32 == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    EXPECT_EQ(stalium_runtime_v1_gc_collect(context.get()), 32);
+    const std::int64_t *current{};
+    std::memcpy(&current, roots[0], sizeof(current));
+    ASSERT_NE(current, nullptr);
+    EXPECT_NE(current, child);
+    EXPECT_EQ(current[1], 42);
+    stalium_runtime_v1_gc_pop(context.get());
 }

@@ -21,6 +21,8 @@ add_executable(stalium_tests
   lexer/lexer_test.cpp
   compiler/pipeline_test.cpp
   runtime/runtime_test.cpp
+  runtime/concurrency_test.cpp
+  runtime/async_io_test.cpp
 )
 target_link_libraries(stalium_tests PRIVATE stalium_parser stalium_semantic stalium_mir stalium_runtime GTest::gtest_main)
 include(GoogleTest)
@@ -37,11 +39,16 @@ add_test(NAME StaliumCli COMMAND "${CMAKE_COMMAND}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/cli.cmake"
 )
 
-if(STALIUM_NATIVE_CLANG AND UNIX)
+if(STALIUM_NATIVE_AVAILABLE)
   add_test(NAME StaliumNative COMMAND "${CMAKE_COMMAND}"
     "-DCOMPILER=$<TARGET_FILE:staliumc>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/native.cmake"
   )
+  add_test(NAME StaliumNativeConcurrency COMMAND "${CMAKE_COMMAND}"
+    "-DCOMPILER=$<TARGET_FILE:staliumc>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/native_concurrency.cmake"
+  )
+  set_tests_properties(StaliumNativeConcurrency PROPERTIES TIMEOUT 60)
   add_test(NAME StaliumTestRunner COMMAND "${CMAKE_COMMAND}"
     "-DCOMPILER=$<TARGET_FILE:staliumc>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/test_runner.cmake"
@@ -53,9 +60,16 @@ if(STALIUM_NATIVE_CLANG AND UNIX)
   )
 endif()
 
+if(WIN32 AND STALIUM_NATIVE_AVAILABLE)
+  add_test(NAME StaliumWindowsExecutable COMMAND "${CMAKE_COMMAND}"
+    "-DCOMPILER=$<TARGET_FILE:staliumc>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/windows_executable.cmake"
+  )
+endif()
+
 add_test(NAME StaliumModules COMMAND "${CMAKE_COMMAND}"
   "-DCOMPILER=$<TARGET_FILE:staliumc>"
-  "-DNATIVE=${STALIUM_NATIVE_CLANG}"
+  "-DNATIVE=${STALIUM_NATIVE_AVAILABLE}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/modules.cmake"
 )
 
@@ -69,7 +83,7 @@ add_test(NAME StaliumVersion COMMAND "${CMAKE_COMMAND}"
   "-DCOMPILER=$<TARGET_FILE:staliumc>" "-DVERSION=${PROJECT_VERSION}"
   -P "${CMAKE_CURRENT_SOURCE_DIR}/version.cmake")
 foreach(profile IN ITEMS source native)
-  if(profile STREQUAL "native" AND NOT (UNIX AND STALIUM_NATIVE_CLANG))
+  if(profile STREQUAL "native" AND NOT STALIUM_NATIVE_AVAILABLE)
     continue()
   endif()
   add_test(NAME StaliumConformance-${profile} COMMAND "${CMAKE_COMMAND}"

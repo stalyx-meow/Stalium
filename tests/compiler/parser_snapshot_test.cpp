@@ -395,6 +395,30 @@ fn main() {
     EXPECT_EQ(pattern.operands.size(), 3U);
 }
 
+TEST(ParserSnapshotTest, RetainsGuardExpressionAndRecoversFromMissingParentheses) {
+    const SourceFile source("guards.stl", R"(
+fn main() {
+    match (value) {
+        Some(item) if item => {}
+        Some(item) if (item > 1) => {}
+        _ => {}
+    }
+}
+)");
+    const auto lexed = Lexer(source).scan();
+    const auto parsed = stalium::parser::parse(source, lexed.tokens);
+    ASSERT_EQ(parsed.diagnostics.size(), 1U);
+    EXPECT_EQ(parsed.diagnostics.front().message, "expected '('");
+    const auto &arms = parsed.module.functions.at(0).body.at(0).arms;
+    ASSERT_EQ(arms.size(), 2U);
+    ASSERT_TRUE(arms[0].guard);
+    const auto &guard = parsed.module.expressions.at(*arms[0].guard);
+    EXPECT_EQ(guard.kind, ast::ExprKind::Binary);
+    EXPECT_EQ(source.text().substr(guard.span.start, guard.span.end - guard.span.start),
+              "item > 1");
+    EXPECT_FALSE(arms[1].guard);
+}
+
 TEST(ParserSnapshotTest, PreservesCompleteDeclarationSubnodeSpans) {
     const SourceFile source("declarations.stl", R"(
 import app.data.{Record as Entry, Cursor}

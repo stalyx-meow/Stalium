@@ -59,6 +59,10 @@ tools, set `STALIUM_CLANG_FORMAT` and `STALIUM_CLANG_TIDY` to their paths.
 `STALIUM_ENABLE_CLANG_TIDY=ON` also runs clang-tidy during first-party
 production builds.
 
+Clang-tidy 21.1.6 with the macOS 26.5 SDK emits a `__has_feature` diagnostic
+when `modernize-use-trailing-return-type` is enabled. `.clang-tidy` disables
+this style check so the lint target can use the same SDK as the build.
+
 ## Release checks
 
 Run `cmake --preset release`, `cmake --build --preset release`, and

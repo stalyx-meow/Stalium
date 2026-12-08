@@ -1,12 +1,17 @@
+#include "concurrency_internal.hpp"
+
 #include "stalium/runtime/runtime.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -24,6 +29,18 @@ struct StringSet {
     std::unordered_set<std::string_view> entries;
 };
 
+struct ManagedTable {
+    struct Entry {
+        std::unique_ptr<std::byte[]> key;
+        std::unique_ptr<std::byte[]> value;
+    };
+
+    std::size_t keySize;
+    std::size_t valueSize;
+    CollectionEqual equal;
+    std::vector<Entry> entries;
+};
+
 struct ManagedArray {
     std::unique_ptr<std::int64_t[]> storage;
     bool marked{};
@@ -33,6 +50,10 @@ struct ManagedArray {
 struct ManagedObject {
     std::unique_ptr<std::byte[]> storage;
     std::span<const std::int64_t> referenceOffsets;
+    std::unique_ptr<ManagedTable> table;
+    std::size_t elementCount{};
+    std::size_t stride{};
+    std::size_t storageSize{};
     ManagedObject *nextPending{};
     bool marked{};
     bool old{};
@@ -53,15 +74,27 @@ struct IntTask {
     IntTask *parent{};
     State state{State::Pending};
     std::int64_t value{};
+    // Engaged for compiler task frames, including results with no reference fields.
+    std::optional<std::span<const std::int64_t>> resultOffsets;
+};
+
+struct RootFrame {
+    std::span<const void *const> slots;
+    std::span<const void *> writable;
 };
 
 struct Context {
+    std::unique_ptr<ConcurrencyState, decltype(&destroy_concurrency)> concurrency{
+        nullptr, destroy_concurrency};
     std::vector<std::unique_ptr<IntTask>> tasks;
-    std::vector<std::span<const void *const>> roots;
+    std::vector<RootFrame> roots;
     std::unordered_map<const void *, ManagedArray> managedArrays;
     std::unordered_map<const void *, ManagedObject> managedObjects;
     std::size_t allocationsSinceCollection{};
     std::size_t youngCollectionsSinceFull{};
+    bool moving{};
+    std::future<std::vector<const void *>> oldMark;
+    std::future<void> oldSweep;
     std::vector<std::unique_ptr<std::int64_t[]>> arrays;
     std::vector<std::unique_ptr<StringIntMap>> maps;
     std::vector<std::unique_ptr<StringSet>> sets;
@@ -88,7 +121,152 @@ Collection *create_collection(std::vector<std::unique_ptr<Collection>> &owner) n
     }
 }
 
+void remember_write(ManagedObject &object) noexcept {
+    if (object.old && !object.referenceOffsets.empty()) {
+        object.remembered = true;
+    }
+}
+
 enum class CollectionScope { Young, Full };
+
+template <typename Visitor> void visit_fields(ManagedObject &object, const Visitor &visit) {
+    const auto fields = [&](std::byte *storage) {
+        for (const auto offset : object.referenceOffsets) {
+            visit(storage + offset);
+        }
+    };
+    if (object.referenceOffsets.empty()) {
+        return;
+    }
+    if (object.table) {
+        for (const auto &entry : object.table->entries) {
+            fields(entry.value.get());
+        }
+    } else if (object.stride != 0) {
+        auto *elements = object.storage.get() + sizeof(std::int64_t);
+        for (std::size_t index = 0; index < object.elementCount; ++index) {
+            fields(elements + index * object.stride);
+        }
+    } else {
+        fields(object.storage.get());
+    }
+}
+
+template <typename Visitor> void visit_roots(const Context &context, const Visitor &visit) {
+    for (const auto &frame : context.roots) {
+        std::ranges::for_each(frame.slots, visit);
+    }
+    for (const auto &task : context.tasks) {
+        if (task->step || task->state == IntTask::State::Executing ||
+            task->state == IntTask::State::Waiting) {
+            std::ranges::for_each(task->roots, visit);
+        }
+    }
+}
+
+const void *load_reference(const std::byte *field) noexcept {
+    const void *reference{};
+    std::memcpy(&reference, field, sizeof(reference));
+    return reference;
+}
+
+void relocate_young(Context &context, CollectionScope scope) noexcept {
+    if (!context.moving ||
+        std::ranges::any_of(context.roots,
+                            [](const RootFrame &frame) { return frame.writable.empty(); }) ||
+        std::ranges::any_of(context.tasks, [](const std::unique_ptr<IntTask> &task) {
+            return !task->resultOffsets && !task->roots.empty();
+        })) {
+        return;
+    }
+    std::unordered_map<const void *, const void *> forwarded;
+    std::unordered_map<const void *, std::unique_ptr<std::int64_t[]>> arrays;
+    std::unordered_map<const void *, std::unique_ptr<std::byte[]>> objects;
+    std::unordered_map<const void *, std::unique_ptr<ManagedTable>> tables;
+    try {
+        for (const auto &[address, array] : context.managedArrays) {
+            if (!array.marked || array.old) {
+                continue;
+            }
+            const auto size = static_cast<std::size_t>(array.storage[0]) + 1;
+            auto replacement = std::make_unique_for_overwrite<std::int64_t[]>(size);
+            std::memcpy(replacement.get(), array.storage.get(), size * sizeof(std::int64_t));
+            forwarded.emplace(address, replacement.get());
+            arrays.emplace(address, std::move(replacement));
+        }
+        for (const auto &[address, object] : context.managedObjects) {
+            if (!object.marked || object.old) {
+                continue;
+            }
+            if (object.table) {
+                auto replacement = std::make_unique<ManagedTable>(
+                    object.table->keySize, object.table->valueSize, object.table->equal);
+                forwarded.emplace(address, replacement.get());
+                tables.emplace(address, std::move(replacement));
+            } else {
+                auto replacement = std::make_unique_for_overwrite<std::byte[]>(object.storageSize);
+                std::memcpy(replacement.get(), object.storage.get(), object.storageSize);
+                forwarded.emplace(address, replacement.get());
+                objects.emplace(address, std::move(replacement));
+            }
+        }
+    } catch (const std::exception &) {
+        // Discovery and reservation finish before anybody's references change.
+        return;
+    }
+    if (forwarded.empty()) {
+        return;
+    }
+    for (auto &[address, replacement] : arrays) {
+        auto node = context.managedArrays.extract(address);
+        node.key() = replacement.get();
+        node.mapped().storage.swap(replacement);
+        context.managedArrays.insert(std::move(node));
+    }
+    for (auto &[address, replacement] : objects) {
+        auto node = context.managedObjects.extract(address);
+        node.key() = replacement.get();
+        node.mapped().storage.swap(replacement);
+        context.managedObjects.insert(std::move(node));
+    }
+    for (auto &[address, replacement] : tables) {
+        auto node = context.managedObjects.extract(address);
+        node.key() = replacement.get();
+        replacement->entries = std::move(node.mapped().table->entries);
+        node.mapped().table.swap(replacement);
+        context.managedObjects.insert(std::move(node));
+    }
+    const auto relocate = [&](const void *reference) {
+        const auto found = forwarded.find(reference);
+        return found == forwarded.end() ? reference : found->second;
+    };
+    for (const auto &frame : context.roots) {
+        for (auto &slot : frame.writable) {
+            slot = relocate(slot);
+        }
+    }
+    for (const auto &task : context.tasks) {
+        for (auto &slot : task->roots) {
+            slot = relocate(slot);
+        }
+        if (task->state == IntTask::State::Complete && task->resultOffsets) {
+            const auto offsets = *task->resultOffsets;
+            const auto first = task->roots.size() - offsets.size();
+            for (std::size_t index = 0; index < offsets.size(); ++index) {
+                std::memcpy(task->result.get() + offsets[index], &task->roots[first + index],
+                            sizeof(const void *));
+            }
+        }
+    }
+    for (auto &[address, object] : context.managedObjects) {
+        if (object.marked || (scope == CollectionScope::Young && object.remembered)) {
+            visit_fields(object, [&](std::byte *field) {
+                const auto reference = relocate(load_reference(field));
+                std::memcpy(field, &reference, sizeof(reference));
+            });
+        }
+    }
+}
 
 template <typename Heap> std::int64_t sweep(Heap &heap, CollectionScope scope) noexcept {
     std::int64_t reclaimed = 0;
@@ -123,50 +301,155 @@ std::int64_t collect(Context &context, CollectionScope scope) noexcept {
             array->second.marked = true;
         }
     };
-    const auto trace = [&](const ManagedObject &object) {
-        for (const auto offset : object.referenceOffsets) {
-            const void *reference{};
-            std::memcpy(&reference, object.storage.get() + offset, sizeof(reference));
-            mark(reference);
-        }
+    const auto trace = [&](ManagedObject &object) {
+        visit_fields(object, [&](const std::byte *field) { mark(load_reference(field)); });
     };
-    for (const auto frame : context.roots) {
-        std::ranges::for_each(frame, mark);
-    }
-    for (const auto &task : context.tasks) {
-        if (task->step || task->state == IntTask::State::Executing ||
-            task->state == IntTask::State::Waiting) {
-            std::ranges::for_each(task->roots, mark);
-        }
-    }
+    visit_roots(context, mark);
     for (auto &entry : context.managedObjects) {
         auto &object = entry.second;
         if (!full && object.remembered) {
             trace(object);
         }
-        // The sweep promotes every surviving young allocation, so no edge
-        // into the young generation carries over to the next collection.
-        object.remembered = false;
     }
     while (pending != nullptr) {
         auto &object = *pending;
         pending = std::exchange(object.nextPending, nullptr);
         trace(object);
     }
+    relocate_young(context, scope);
+    // Every surviving young allocation is promoted, so the remembered set is now empty.
+    for (auto &[address, object] : context.managedObjects) {
+        object.remembered = false;
+    }
     context.allocationsSinceCollection = 0;
     context.youngCollectionsSinceFull = full ? 0 : context.youngCollectionsSinceFull + 1;
     return sweep(context.managedArrays, scope) + sweep(context.managedObjects, scope);
+}
+
+void start_old_mark(Context &context) {
+    // A single mutator owns this heap. After this safepoint it can discover old
+    // objects only by following references reachable in the snapshot. Fresh
+    // allocations are outside the snapshot and cannot resurrect dead objects.
+    std::unordered_map<const void *, std::vector<const void *>> graph;
+    graph.reserve(context.managedArrays.size() + context.managedObjects.size());
+    for (const auto &entry : context.managedArrays) {
+        graph.try_emplace(entry.first);
+    }
+    for (auto &[address, object] : context.managedObjects) {
+        auto &edges = graph[address];
+        visit_fields(object, [&](const std::byte *field) {
+            if (const auto reference = load_reference(field)) {
+                edges.push_back(reference);
+            }
+        });
+    }
+    std::vector<const void *> roots;
+    visit_roots(context, [&](const void *root) {
+        if (root) {
+            roots.push_back(root);
+        }
+    });
+    context.oldMark = std::async(
+        std::launch::async, [graph = std::move(graph), pending = std::move(roots)]() mutable {
+            while (!pending.empty()) {
+                auto node = graph.extract(pending.back());
+                pending.pop_back();
+                if (node) {
+                    const auto &edges = node.mapped();
+                    pending.insert(pending.end(), edges.begin(), edges.end());
+                }
+            }
+            std::vector<const void *> dead;
+            dead.reserve(graph.size());
+            for (const auto &entry : graph) {
+                dead.push_back(entry.first);
+            }
+            return dead;
+        });
+}
+
+void finish_old_mark(Context &context) {
+    if (!context.oldMark.valid() ||
+        context.oldMark.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return;
+    }
+    const auto dead = context.oldMark.get();
+    std::vector<decltype(context.managedArrays)::node_type> arrays;
+    std::vector<decltype(context.managedObjects)::node_type> objects;
+    arrays.reserve(std::min(dead.size(), context.managedArrays.size()));
+    objects.reserve(std::min(dead.size(), context.managedObjects.size()));
+    for (const auto address : dead) {
+        if (auto node = context.managedArrays.extract(address)) {
+            arrays.push_back(std::move(node));
+        } else if (auto object = context.managedObjects.extract(address)) {
+            objects.push_back(std::move(object));
+        }
+    }
+    if (!arrays.empty() || !objects.empty()) {
+        context.oldSweep = std::async(std::launch::async, [arrays = std::move(arrays),
+                                                           objects = std::move(objects)]() mutable {
+            arrays.clear();
+            objects.clear();
+        });
+    }
+}
+
+bool old_worker_available(Context &context) {
+    if (!context.oldSweep.valid()) {
+        return true;
+    }
+    if (context.oldSweep.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return false;
+    }
+    context.oldSweep.get();
+    return true;
 }
 
 void allocation_safepoint(Context &context) noexcept {
     constexpr std::size_t collectionInterval = 32;
     constexpr std::size_t youngCollectionsPerFull = 4;
     if (context.allocationsSinceCollection >= collectionInterval) {
-        const auto scope = context.youngCollectionsSinceFull == youngCollectionsPerFull
-                               ? CollectionScope::Full
-                               : CollectionScope::Young;
-        (void)collect(context, scope);
+        if (!context.moving) {
+            const auto scope = context.youngCollectionsSinceFull == youngCollectionsPerFull
+                                   ? CollectionScope::Full
+                                   : CollectionScope::Young;
+            (void)collect(context, scope);
+            return;
+        }
+        try {
+            finish_old_mark(context);
+        } catch (const std::exception &) {
+            // A later cycle can retry the old-generation work.
+        }
+        (void)collect(context, CollectionScope::Young);
+        if (context.youngCollectionsSinceFull >= youngCollectionsPerFull &&
+            !context.oldMark.valid()) {
+            try {
+                if (old_worker_available(context)) {
+                    start_old_mark(context);
+                    context.youngCollectionsSinceFull = 0;
+                }
+            } catch (const std::exception &) {
+                // The young collection is already complete.
+            }
+        }
     }
+}
+
+bool valid_offsets(std::int64_t size, const std::int64_t *offsets, std::int64_t count) noexcept {
+    constexpr auto pointerSize = static_cast<std::int64_t>(sizeof(const void *));
+    if (size < 0 || count < 0 || count > size / pointerSize || (count != 0 && offsets == nullptr) ||
+        static_cast<std::uint64_t>(size) > std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+    std::int64_t next = 0;
+    for (const auto offset : std::span(offsets, static_cast<std::size_t>(count))) {
+        if (offset < next || offset > size - pointerSize) {
+            return false;
+        }
+        next = offset + pointerSize;
+    }
+    return true;
 }
 
 } // namespace
@@ -175,8 +458,31 @@ Context *stalium_runtime_v1_create() noexcept {
     return new (std::nothrow) Context;
 }
 
+Context *stalium_runtime_v1_create_moving() noexcept {
+    auto *context = stalium_runtime_v1_create();
+    if (context) {
+        context->moving = true;
+    }
+    return context;
+}
+
+ConcurrencyState *get_concurrency(const Context *context) noexcept {
+    return context ? context->concurrency.get() : nullptr;
+}
+
+void set_concurrency(Context *context, ConcurrencyState *state) noexcept {
+    context->concurrency.reset(state);
+}
+
+bool context_uses_moving_gc(const Context *context) noexcept {
+    return context->moving;
+}
+
 void stalium_runtime_v1_destroy(Context *context) noexcept {
-    delete context;
+    if (context) {
+        context->concurrency.reset();
+        delete context;
+    }
 }
 
 std::int64_t *stalium_runtime_v1_int_array(Context *context, std::int64_t count) noexcept {
@@ -204,11 +510,20 @@ std::int32_t stalium_runtime_v1_gc_push(Context *context, const void *const *slo
         return 0;
     }
     try {
-        context->roots.emplace_back(slots, static_cast<std::size_t>(count));
+        context->roots.push_back({{slots, static_cast<std::size_t>(count)}, {}});
         return 1;
     } catch (const std::exception &) {
         return 0;
     }
+}
+
+std::int32_t stalium_runtime_v1_gc_push_moving(Context *context, const void **slots,
+                                               std::int64_t count) noexcept {
+    if (!stalium_runtime_v1_gc_push(context, slots, count)) {
+        return 0;
+    }
+    context->roots.back().writable = {slots, static_cast<std::size_t>(count)};
+    return 1;
 }
 
 void stalium_runtime_v1_gc_pop(Context *context) noexcept {
@@ -218,17 +533,132 @@ void stalium_runtime_v1_gc_pop(Context *context) noexcept {
 }
 
 std::int64_t stalium_runtime_v1_gc_collect(Context *context) noexcept {
-    return context == nullptr ? 0 : collect(*context, CollectionScope::Full);
+    if (!context) {
+        return 0;
+    }
+    // Discard any snapshot before the full collection is free to recycle its addresses.
+    context->oldMark = {};
+    return collect(*context, CollectionScope::Full);
 }
 
 void stalium_runtime_v1_gc_write_barrier(Context *context, const ObjectPayload *object) noexcept {
-    if (context == nullptr || object == nullptr) {
-        return;
+    if (context && object) {
+        if (const auto entry = context->managedObjects.find(object);
+            entry != context->managedObjects.end()) {
+            remember_write(entry->second);
+        }
     }
-    if (const auto entry = context->managedObjects.find(object);
-        entry != context->managedObjects.end() && entry->second.old) {
-        entry->second.remembered = true;
+}
+
+void *stalium_runtime_v1_gc_array(Context *context, std::int64_t count, std::int64_t stride,
+                                  const std::int64_t *offsets, std::int64_t offsetCount) noexcept {
+    constexpr auto header = sizeof(count);
+    constexpr auto maxPayload = std::numeric_limits<std::size_t>::max() - header;
+    if (!context || count < 0 || stride <= 0 || !valid_offsets(stride, offsets, offsetCount) ||
+        static_cast<std::uint64_t>(count) > maxPayload / static_cast<std::uint64_t>(stride)) {
+        return nullptr;
     }
+    const auto cells = static_cast<std::size_t>(count);
+    const auto width = static_cast<std::size_t>(stride);
+    allocation_safepoint(*context);
+    try {
+        auto storage = std::make_unique<std::byte[]>(header + cells * width);
+        std::memcpy(storage.get(), &count, header);
+        const void *nullReference = nullptr;
+        for (const auto offset : std::span(offsets, static_cast<std::size_t>(offsetCount))) {
+            for (std::size_t index = 0; index < cells; ++index) {
+                std::memcpy(storage.get() + header + index * width + offset, &nullReference,
+                            sizeof(nullReference));
+            }
+        }
+        auto *address = storage.get();
+        context->managedObjects.emplace(
+            address,
+            ManagedObject{.storage = std::move(storage),
+                          .referenceOffsets = {offsets, static_cast<std::size_t>(offsetCount)},
+                          .elementCount = cells,
+                          .stride = width,
+                          .storageSize = header + cells * width});
+        ++context->allocationsSinceCollection;
+        return address;
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
+ManagedTable *stalium_runtime_v1_gc_table(Context *context, std::int64_t keySize,
+                                          std::int64_t valueSize, const std::int64_t *valueOffsets,
+                                          std::int64_t offsetCount,
+                                          CollectionEqual equal) noexcept {
+    if (!context || !equal || keySize <= 0 ||
+        static_cast<std::uint64_t>(keySize) > std::numeric_limits<std::size_t>::max() ||
+        !valid_offsets(valueSize, valueOffsets, offsetCount)) {
+        return nullptr;
+    }
+    allocation_safepoint(*context);
+    try {
+        auto table = std::make_unique<ManagedTable>(static_cast<std::size_t>(keySize),
+                                                    static_cast<std::size_t>(valueSize), equal);
+        auto *address = table.get();
+        context->managedObjects.emplace(
+            address,
+            ManagedObject{.referenceOffsets = {valueOffsets, static_cast<std::size_t>(offsetCount)},
+                          .table = std::move(table)});
+        ++context->allocationsSinceCollection;
+        return address;
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
+std::int32_t stalium_runtime_v1_table_put(Context *context, ManagedTable *table, const void *key,
+                                          const void *value) noexcept {
+    if (!context || !table || !key) {
+        return 0;
+    }
+    const auto owner = context->managedObjects.find(table);
+    if (owner == context->managedObjects.end() || owner->second.table.get() != table ||
+        (table->valueSize != 0 && !value)) {
+        return 0;
+    }
+    for (const auto &entry : table->entries) {
+        if (table->equal(entry.key.get(), key)) {
+            if (table->valueSize != 0) {
+                std::memmove(entry.value.get(), value, table->valueSize);
+                remember_write(owner->second);
+            }
+            return 1;
+        }
+    }
+    try {
+        ManagedTable::Entry entry{.key = std::make_unique<std::byte[]>(table->keySize)};
+        std::memcpy(entry.key.get(), key, table->keySize);
+        if (table->valueSize != 0) {
+            entry.value = std::make_unique<std::byte[]>(table->valueSize);
+            std::memcpy(entry.value.get(), value, table->valueSize);
+        }
+        table->entries.push_back(std::move(entry));
+        remember_write(owner->second);
+        return 1;
+    } catch (const std::exception &) {
+        return 0;
+    }
+}
+
+const void *stalium_runtime_v1_table_find(const ManagedTable *table, const void *key) noexcept {
+    if (!table || !key) {
+        return nullptr;
+    }
+    for (const auto &entry : table->entries) {
+        if (table->equal(entry.key.get(), key)) {
+            return table->valueSize != 0 ? entry.value.get() : entry.key.get();
+        }
+    }
+    return nullptr;
+}
+
+std::int64_t stalium_runtime_v1_table_length(const ManagedTable *table) noexcept {
+    return table ? static_cast<std::int64_t>(table->entries.size()) : 0;
 }
 
 std::int64_t *stalium_runtime_v1_gc_int_array(Context *context, std::int64_t count) noexcept {
@@ -252,31 +682,22 @@ std::int64_t *stalium_runtime_v1_gc_int_array(Context *context, std::int64_t cou
 ObjectPayload *stalium_runtime_v1_gc_object(Context *context, std::int64_t size,
                                             const std::int64_t *offsets,
                                             std::int64_t count) noexcept {
-    constexpr auto pointerSize = static_cast<std::int64_t>(sizeof(const void *));
-    if (context == nullptr || size < 0 || count < 0 || count > size / pointerSize ||
-        (count != 0 && offsets == nullptr) ||
-        static_cast<std::uint64_t>(size) > std::numeric_limits<std::size_t>::max()) {
+    if (context == nullptr || !valid_offsets(size, offsets, count)) {
         return nullptr;
     }
     const std::span referenceOffsets(offsets, static_cast<std::size_t>(count));
-    std::int64_t next = 0;
-    for (const auto offset : referenceOffsets) {
-        if (offset < next || offset > size - pointerSize) {
-            return nullptr;
-        }
-        next = offset + pointerSize;
-    }
     allocation_safepoint(*context);
     try {
-        auto storage = std::make_unique<std::byte[]>(
-            static_cast<std::size_t>(std::max<std::int64_t>(size, 1)));
+        const auto storageSize = static_cast<std::size_t>(std::max<std::int64_t>(size, 1));
+        auto storage = std::make_unique<std::byte[]>(storageSize);
         const void *nullReference = nullptr;
         for (const auto offset : referenceOffsets) {
             std::memcpy(storage.get() + offset, &nullReference, sizeof(nullReference));
         }
         auto *address = storage.get();
-        context->managedObjects.emplace(address,
-                                        ManagedObject{std::move(storage), referenceOffsets});
+        context->managedObjects.emplace(address, ManagedObject{.storage = std::move(storage),
+                                                               .referenceOffsets = referenceOffsets,
+                                                               .storageSize = storageSize});
         ++context->allocationsSinceCollection;
         return static_cast<ObjectPayload *>(static_cast<void *>(address));
     } catch (const std::exception &) {
@@ -359,6 +780,22 @@ IntTask *stalium_runtime_v1_task_create_typed(Context *context, TaskStep step,
     } catch (const std::exception &) {
         return nullptr;
     }
+}
+
+IntTask *stalium_runtime_v1_task_create_relocatable(Context *context, TaskStep step,
+                                                    std::int64_t frameSize, std::int64_t rootCount,
+                                                    std::int64_t resultSize,
+                                                    const std::int64_t *resultOffsets,
+                                                    std::int64_t resultRoots) noexcept {
+    if (!valid_offsets(resultSize, resultOffsets, resultRoots)) {
+        return nullptr;
+    }
+    auto *task = stalium_runtime_v1_task_create_typed(context, step, frameSize, rootCount,
+                                                      resultSize, resultRoots);
+    if (task) {
+        task->resultOffsets = std::span(resultOffsets, static_cast<std::size_t>(resultRoots));
+    }
+    return task;
 }
 
 void *stalium_runtime_v1_task_frame(IntTask *task) noexcept {

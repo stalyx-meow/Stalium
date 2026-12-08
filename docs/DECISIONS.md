@@ -281,7 +281,7 @@ conversion. Native emission shares the underlying representation, including
 root slots for wrapped managed arrays and nullable arrays.
 
 
-## DEC-032 — Native managed-array and task ABI slice
+## DEC-032 — Initial native managed-array and task ABI slice
 
 - Dynamic integer arrays use a separate managed v1 allocation entry.
   Verified MIR determines typed shadow-stack slots for array locals and
@@ -297,14 +297,20 @@ root slots for wrapped managed arrays and nullable arrays.
 
 ## DEC-033 — Finite match statements
 
-The subject is parenthesized and evaluated once. Native finite matches
-cover Bool, nonempty plain enums, Option<Int> and Result<Int, String>.
-Enum cases may be bare or qualified. Constructor patterns bind a single
-payload name local to the arm, or discard it with `_`. The wildcard
-pattern covers all remaining cases. The checker rejects missing,
-duplicate and unreachable arms. A match guarantees a return when every
-arm guarantees a return. HIR stores typed branch tests and MIR evaluates
-them in order, with the final exhaustive arm as the fallback.
+The subject is parenthesized and evaluated once. Native matches support
+Bool, nonempty enums, Option and Result with supported native layouts.
+Constructor patterns recursively test payloads. Payload names are local
+to the arm. Nested literals compare with the payload's ordinary equality.
+Enum cases may be bare or qualified. An optional `if (condition)` guard
+runs after the structural match and all bindings. A false guard advances
+to the next arm, and guarded arms contribute no exhaustiveness coverage.
+
+The coverage check specializes prior unguarded rows by constructor and
+payload position. It rejects gaps in coverage and arms fully covered by
+earlier unguarded arms. Open literal domains require a catch-all payload
+pattern wherever the other rows leave a gap. HIR stores short-circuit
+structural tests, arm bindings and guards. MIR branches from successful
+structural matches to bindings and then guards, in source order.
 
 ## DEC-034 — Native integer bitwise operators and exponentiation
 
@@ -398,13 +404,91 @@ inherited contracts by type parameter position and bounds, and calls
 infer type arguments using the ordinary overload rules. Methods on a
 generic parameter resolve through its Interface bounds.
 
-Native lowering supports nongeneric Classes without bases with explicitly
-typed instance fields. Field initializers cannot use `this` and run in
+Native lowering supports concrete Classes and eligible generic Class
+instantiations with explicitly typed instance fields. Field initializers cannot use `this` and run in
 declaration order before the constructor body. Each constructor must begin
 by assigning every field that lacks an initializer, with one unconditional
-assignment per field and no use of `this` on the right-hand sides. Concrete
-method calls use their resolved definitions. Safe access through a nullable
+assignment per field and no use of `this` on the right-hand sides. Safe access through a nullable
 Class reference lifts reference fields to nullable values and wraps scalar
-fields in `Option`. General constructor flow analysis, inherited and
-Interface dispatch, and dependent associated type projections remain open.
+fields in `Option`. General constructor flow analysis and dependent associated
+type projections remain open.
+
+Derived constructors may begin with `super(arguments)`. In its absence the
+compiler initializes the base through an accessible zero-argument constructor
+or the base's implicit constructor. Base initialization finishes before
+derived field initializers and the remaining constructor body. While running a
+base initializer, `this` dispatches within the base being initialized. A `super`
+method call uses the selected base implementation directly. Public and protected
+instance calls dispatch using the concrete object's class ID. Omitted arguments
+take their defaults from the statically selected declaration before dispatch.
+Interface references hold the same managed pointer as the class reference.
+Specialization preserves interface method identity across independent interfaces
+with matching names. Exact signatures take priority over variance adaptations
+for a method inherited through multiple views. Generic class
+applications keep their substituted base layouts and participate in dispatch
+after specialization.
 Unsupported operations receive a source diagnostic before native lowering.
+
+## DEC-040 — Windows x64 native toolchain
+
+On Windows x64, the external Clang backend targets
+`x86_64-pc-windows-msvc`. The driver uses the MSVC-compatible linker selected
+by CMake and links the COFF object with the runtime library from the same
+Stalium build. The linker resolves the Windows SDK and CRT libraries from
+the x64 developer environment. The compatibility stdio library provides
+the callable `printf` symbol used by generated IR.
+
+`build` defaults to the source path with its extension replaced by `.exe`.
+An explicit `-o` path is used as given. The driver stages the executable
+before publishing it. `run` executes the staged program and removes the
+staging directory afterward. The generated object retains the existing
+compiler stack maps and runtime root registration protocol.
+
+## Native closure representation
+
+An expression lambda captures referenced lexical locals by value when the
+lambda is evaluated. Assigning a captured local in the enclosing function
+later does not change the snapshot. Objects and collections retain their
+normal reference semantics, so mutations through aliases remain visible.
+Parameters shadow captured names. An inner lambda can capture a value from
+any enclosing function or lambda.
+
+A function value carries a code pointer and an optional managed environment.
+Free-function references use the same calling convention with an empty
+environment. The compiler supplies precise capture offsets for the collector,
+including managed leaves of algebraic values and other closure environments.
+Sharing a closure copies its code and environment reference. Explicit move
+and by-reference capture modes remain open.
+
+## Native collection storage and mutation
+
+Array literals allocate a fresh fixed-length array. An array starts with a
+length word and stores contiguous values at the LLVM-computed element stride.
+Map and Set entries own copies of typed key and value bytes. Native keys use
+value equality on supported scalars, strings, and algebraic payloads. The
+runtime invokes compiler-generated equality functions and currently uses a
+linear lookup. Repeated keys update the value and repeated Set elements
+coalesce. Array and table storage participate in managed collection.
+Compiler-generated offset lists identify the managed fields of each element
+or map value. Writes register the parent for young-generation tracing.
+
+Indexed Array stores require an in-range index. Indexed Map stores insert or
+replace the entry. Compound assignments read before evaluating the right-hand
+side and reuse the evaluated receiver and index. An absent entry traps on
+that read. `??=` evaluates the fallback only if the indexed value is null.
+A constant binding still permits writes through its collection reference.
+
+## DEC-041 — Moving collection and isolated concurrency
+
+Generated programs use mutable root slots and reload relocated references at
+safepoints. Young survivors are copied and promoted. Old marking operates on
+an immutable graph and root snapshot, and a later safepoint detaches dead
+storage for background reclamation. Each runtime context has one mutator.
+
+Task groups run their scope body in the parent context and drain child jobs
+on return. Child jobs and native threads run with isolated heaps and only
+exchange `Int` arguments and results. Worker entries must be directly supplied
+capture-free synchronous callables. Workers steal ready jobs and may help a
+joining group. Cancellation is inherited and cooperative. The first async I/O
+surface is a blocking-pool regular-file byte read and a timer queue. See
+`CONCURRENCY.md`, `MEMORY_MODEL.md`, and `ABI.md` for precise contracts.

@@ -114,6 +114,7 @@ class CleanupLowerer {
             }
             for (auto &arm : stmt.arms) {
                 check_propagation(arm.condition);
+                check_propagation(arm.guard);
                 arm.body = lower_block(std::move(arm.body), loopFloor);
             }
             body.push_back(std::move(stmt));

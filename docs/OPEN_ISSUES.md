@@ -11,8 +11,8 @@ Codex must not silently resolve these as if they were user-confirmed decisions. 
 5. **Mutability and aliasing**: Convert DEC-015-D-3 option B into a precise borrow/aliasing rule. Read-only reference semantics must not be approximated by `const` alone.
 6. **Class equality/copy/lifecycle**: Expand the selected DEC-015-B-1-8 outcomes into exact rules for identity equality, structural equality, explicit cloning, initialization failure, and destruction.
 7. **Enum tag range/layout**: Exact integer range, duplicate tags, payload layout, and niche optimization policy.
-8. **GC ABI**: Exact object header, stack-map format, safepoint protocol, moving pointer update, thread registration, pinning, and FFI handles.
-9. **Async and GC interaction**: Typed task frames retain roots across await. Cancellation cleanup, executor shutdown and panic propagation remain open.
+8. **GC ABI**: Generated roots support relocation within a context. Shared-heap thread registration, pinning, and FFI handles remain open.
+9. **Async and GC interaction**: Typed task frames retain relocatable roots across await. Cross-worker resumable callbacks, cancellation cleanup on exceptional exits, and panic propagation remain open.
 10. **Exception ABI**: Unwinding strategy, cleanup ordering, panic boundary, and C ABI interoperability.
 11. **ABI stability**: Native ABI versioning, symbol mangling grammar, calling convention, aggregate passing, and generic symbol policy.
 
@@ -21,12 +21,12 @@ Codex must not silently resolve these as if they were user-confirmed decisions. 
 12. `Int` on future targets. The macOS ARM64 width and arithmetic rules are recorded in DEC-025.
 13. Float32 and cross-target floating-point behavior. Native Float64 is defined in DEC-026. Signed integer division and remainder are defined in DEC-025.
 14. String indexing model (bytes, Unicode scalar values, grapheme clusters) and complexity.
-15. Array mutability, capacity behavior, and slice invalidation.
-16. Map/Set iteration order and hash randomization guarantees.
+15. Dynamic Array capacity behavior and slice invalidation. Arrays currently have fixed length and support indexed mutation.
+16. Map/Set iteration order and hash randomization guarantees. The native table currently uses linear lookup with typed equality.
 17. Exact default visibility and module export rules from DEC-015-B-6.
 18. Attribute registry and derive list.
-19. Extend pattern coverage to guards and nested patterns. Native finite matches follow DEC-033 and include flat payload enum patterns with supported native layouts.
-20. Lambda capture modes and closure lifetime.
+19. Extend match subjects and coverage beyond the finite types in DEC-033. Native finite matches already support nested payload patterns and guards.
+20. Explicit move and by-reference lambda capture. Native expression lambdas capture referenced locals by value and keep their managed environments alive through GC.
 21. Variance uses declaration-site `out` and `in` with invariance by default. Runtime representation remains open.
 22. Import resolution, cyclic modules, re-export, and wildcard import behavior.
 23. Package manifest schema, lockfile format, registry protocol, and supply-chain verification.
