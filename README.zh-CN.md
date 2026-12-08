@@ -6,7 +6,7 @@
 
 Stalium 是一门静态强类型的通用编程语言，面向系统软件和通用应用开发。源码使用 `.stl` 扩展名，由 `staliumc` 检查、编译和运行。当前语言基线为 **0.1.0**，编译器和运行时以 C++20 实现，原生后端使用 LLVM。
 
-**平台支持**　macOS ARM64 和 Linux x86-64 支持原生构建与运行。Windows x64 支持词法、语法和类型检查，以及 HIR、MIR、LLVM IR 查看。 [发布验证](PROGRESS.md) · [版本兼容政策](docs/COMPATIBILITY.md)
+**平台支持**　macOS ARM64、Linux x86-64 和 Windows x64 支持原生构建与运行。Windows 使用 LLVM Clang 和 MSVC x64 工具链。 [发布验证](PROGRESS.md) · [版本兼容政策](docs/COMPATIBILITY.md)
 
 ### 快速上手
 
@@ -43,6 +43,17 @@ build/release/compiler/staliumc check main.stl
 build/release/compiler/staliumc run main.stl
 ```
 
+在 Windows x64 上，安装 Visual Studio 2022 的 C++ 构建工具、Windows SDK 和
+LLVM Clang。打开 **x64 Native Tools Command Prompt for VS 2022**，在仓库根目录
+构建编译器，再生成并运行示例程序。
+
+```bat
+cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON
+cmake --build --preset release
+build\release\compiler\staliumc.exe build main.stl
+main.exe
+```
+
 ### 已实现
 
 | 领域 | 当前可用功能 |
@@ -63,7 +74,7 @@ build/release/compiler/staliumc run main.stl
 | 运行时与系统能力 | 移动和并发 GC、任务组、取消、工作线程调度、线程和异步 I/O |
 | 错误处理与互操作 | 异常解栈、跨活动 `defer` 的 `Result` 错误传播、原始指针和更完整的 C ABI 类型支持 |
 | 标准库与工具 | 文件、时间、网络等标准库模块，格式化器、LSP、完整调试器集成、包管理和增量构建 |
-| 平台 | Windows 原生链接与执行、更多目标平台的验证 |
+| 平台 | 更多目标平台的验证 |
 
 [中文手册](docs/LANGUAGE_GUIDE.zh-CN.md) · [路线图](ROADMAP.md) · [开放问题](docs/OPEN_ISSUES.md)
 

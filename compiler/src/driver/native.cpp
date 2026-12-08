@@ -14,7 +14,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include <limits>
+#include <bit>
 #include <memory>
 #include <random>
 #include <windows.h>
@@ -120,13 +120,23 @@ std::filesystem::path compiler_directory() {
 #endif
 
 std::filesystem::path runtime_archive() {
-    const auto root = compiler_directory().parent_path();
+    const auto directory = compiler_directory();
+    const auto root = directory.parent_path();
     for (const auto sibling : {"lib", "runtime"}) {
         const auto archive = root / sibling / STALIUM_NATIVE_RUNTIME;
         if (std::filesystem::is_regular_file(archive)) {
             return archive;
         }
     }
+#ifdef _WIN32
+    if (root.filename() == "compiler") {
+        const auto archive =
+            root.parent_path() / "runtime" / directory.filename() / STALIUM_NATIVE_RUNTIME;
+        if (std::filesystem::is_regular_file(archive)) {
+            return archive;
+        }
+    }
+#endif
     throw std::runtime_error("cannot locate the matching Stalium runtime archive");
 }
 
@@ -178,7 +188,7 @@ int launch(const std::vector<std::filesystem::path> &arguments) {
     if (!::GetExitCodeProcess(process.get(), &status)) {
         windows_error("cannot read child exit status");
     }
-    return status <= std::numeric_limits<int>::max() ? static_cast<int>(status) : 1;
+    return std::bit_cast<int>(status);
 }
 #else
 int launch(std::vector<std::string> arguments, char **environment = environ) {

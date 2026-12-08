@@ -6,7 +6,7 @@
 
 Stalium is a statically and strongly typed general-purpose language for systems software and applications. Write source in `.stl` files and use `staliumc` to check, compile, and run it. The current language baseline is **0.1.0**. The compiler and runtime are written in C++20, and the native backend uses LLVM.
 
-**Platforms**　macOS ARM64 and Linux x86-64 support native build and execution. Windows x64 supports lexing, parsing, type checking, and inspection of HIR, MIR, and LLVM IR. [Release verification](PROGRESS.md) · [Compatibility policy](docs/COMPATIBILITY.md)
+**Platforms**　macOS ARM64, Linux x86-64, and Windows x64 support native build and execution. Windows builds use LLVM Clang and the MSVC x64 toolchain. [Release verification](PROGRESS.md) · [Compatibility policy](docs/COMPATIBILITY.md)
 
 ### Quick start
 
@@ -43,6 +43,17 @@ build/release/compiler/staliumc check main.stl
 build/release/compiler/staliumc run main.stl
 ```
 
+On Windows x64, use an **x64 Native Tools Command Prompt for VS 2022** with
+the C++ build tools, Windows SDK and LLVM Clang installed. Run these commands
+from the repository root to build the compiler and run the sample.
+
+```bat
+cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON
+cmake --build --preset release
+build\release\compiler\staliumc.exe build main.stl
+main.exe
+```
+
 ### Implemented
 
 | Area | Available today |
@@ -63,7 +74,7 @@ build/release/compiler/staliumc run main.stl
 | Runtime and systems | Moving and concurrent GC, task groups, cancellation, worker scheduling, threads, and asynchronous I/O |
 | Errors and interop | Exception unwinding, `Result` propagation across active `defer` actions, raw pointers, and broader C ABI types |
 | Library and tools | Standard-library modules for files, time, and networking, plus a formatter, LSP, full debugger integration, package management, and incremental builds |
-| Platforms | Native Windows linking and execution, and validation on more targets |
+| Platforms | Validation on more targets |
 
 [English manual](docs/LANGUAGE_GUIDE.md) · [Roadmap](ROADMAP.md) · [Open issues](docs/OPEN_ISSUES.md)
 

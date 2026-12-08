@@ -23,7 +23,6 @@ jobs:
           - platform: Windows x64
             os: windows-2022
             native: "ON"
-            flags: -DCMAKE_CXX_FLAGS=/utf-8
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang clang-tidy ninja-build
       - name: Configure release build
-        run: cmake --preset release -DSTALIUM_REQUIRE_NATIVE=${{ matrix.native }} ${{ matrix.flags }}
+        run: cmake --preset release -DSTALIUM_REQUIRE_NATIVE=${{ matrix.native }}
       - name: Build
         run: cmake --build --preset release --parallel 4
       - name: Test

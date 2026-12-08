@@ -2,11 +2,9 @@ set(work "${CMAKE_CURRENT_BINARY_DIR}/native-cli")
 file(MAKE_DIRECTORY "${work}")
 if(WIN32)
   set(executable "${work}/compiled app.exe")
-  set(trap_status_pattern "^1$")
   set(newline_hex "0d0a")
 else()
   set(executable "${work}/compiled app")
-  set(trap_status_pattern "^1[0-9][0-9]$")
   set(newline_hex "0a")
 endif()
 
@@ -15,6 +13,23 @@ function(expect command program status output diagnostic)
     WORKING_DIRECTORY "${work}" RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err)
   if(NOT result STREQUAL status OR NOT out MATCHES "${output}" OR NOT err MATCHES "${diagnostic}")
     message(FATAL_ERROR "${command} ${program}: exit ${result}, stdout=[${out}], stderr=[${err}]")
+  endif()
+endfunction()
+
+function(expect_trap program)
+  execute_process(COMMAND "${COMPILER}" run "${work}/${program}.stl"
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if(WIN32)
+    expect(build "${program}" 0 "^$" "^$" -o "${work}/trap.exe")
+    execute_process(COMMAND "${work}/trap.exe" RESULT_VARIABLE direct_status)
+    if(direct_status STREQUAL "0" OR NOT status STREQUAL direct_status)
+      message(FATAL_ERROR "${program}: run returned ${status}, direct execution returned ${direct_status}")
+    endif()
+  elseif(NOT status MATCHES "^1[0-9][0-9]$")
+    message(FATAL_ERROR "${program}: expected signal exit, received ${status}")
+  endif()
+  if(NOT output STREQUAL "" OR NOT error STREQUAL "")
+    message(FATAL_ERROR "${program}: unexpected stdout=[${output}], stderr=[${error}]")
   endif()
 endfunction()
 
@@ -330,11 +345,7 @@ file(WRITE "${work}/shift.stl" "fn main() { println(-16 >> 2); println(2 + 3 << 
 expect(run shift 0 "^-4\n10\n$" "^$")
 foreach(index IN ITEMS -1 1)
   file(WRITE "${work}/bounds.stl" "fn main() { println([1][${index}]) }\n")
-  execute_process(COMMAND "${COMPILER}" run "${work}/bounds.stl"
-    RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-  if(NOT trap_status MATCHES "${trap_status_pattern}" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
-    message(FATAL_ERROR "Array bounds failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
-  endif()
+  expect_trap(bounds)
 endforeach()
 file(WRITE "${work}/foreach.stl" [=[
 fn input() -> Int[] {
@@ -450,11 +461,7 @@ expect(check set-element 1 "^$" "set element type")
 file(WRITE "${work}/missing-map-key.stl" [=[
 fn main() { const table = {"one": 1}; println(table["two"]) }
 ]=])
-execute_process(COMMAND "${COMPILER}" run "${work}/missing-map-key.stl"
-  RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-if(NOT trap_status MATCHES "${trap_status_pattern}" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
-  message(FATAL_ERROR "Map missing-key failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
-endif()
+expect_trap(missing-map-key)
 file(WRITE "${work}/algebraic.stl" [=[
 fn parseNumber(ok: Bool) -> Result<Int, String> {
     if (ok) { return Ok(41) }
@@ -832,11 +839,7 @@ file(WRITE "${work}/negative-exponent.stl" [=[
 fn power(base: Int, exp: Int) -> Int { return base ** exp }
 fn main() { println(power(2, -1)) }
 ]=])
-execute_process(COMMAND "${COMPILER}" run "${work}/negative-exponent.stl"
-  RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-if(NOT trap_status MATCHES "${trap_status_pattern}" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
-  message(FATAL_ERROR "Negative exponent failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
-endif()
+expect_trap(negative-exponent)
 
 file(WRITE "${work}/ranges.stl" [=[
 fn start() -> Int { println("start"); return 0 }

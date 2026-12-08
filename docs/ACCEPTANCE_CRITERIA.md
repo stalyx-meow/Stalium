@@ -38,6 +38,8 @@
 ## Backend milestone
 - LLVM version and binding choice documented.
 - At least one function can be emitted, linked, and executed.
+- Windows x64 produces a PE executable from `.stl`. Tests run the `.exe`
+  directly and check output, exit status, and preservation after a failed build.
 - Debug information points to source lines.
 - Backend does not bypass type checking.
 - A match subject and integer range bounds each evaluate once. Inclusive integer ranges visit the maximum Int endpoint without overflowing.

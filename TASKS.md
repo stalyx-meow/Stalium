@@ -107,6 +107,7 @@ macOS, Linux, and the Windows front end. Hosted verification passed.
 - [x] ST-091 Cross-platform CI.
 - [x] ST-092 Reproducible clean build.
 - [x] ST-093 Versioned language/package compatibility policy.
+- [x] ST-094 Windows x64 native executable generation and execution.
 
 ST-090 runs the source and native conformance profiles alongside the compiler,
 runtime and integration regression suites. ST-092 verifies two independent
@@ -117,3 +118,7 @@ ST-093 specifies language and source package compatibility in
 
 ST-091 has a release workflow for macOS ARM64 and Linux x64 native builds and
 Windows x64 front-end coverage. [GitHub Actions run 47786042969, attempt 2](https://github.com/stalyx-meow/Stalium/actions/runs/47786042969/attempts/2) passed all three jobs on `c757ff0`.
+
+ST-094 enables native Windows x64 linking, execution, and conformance.
+The Windows acceptance test builds from `.stl` and runs the resulting
+`.exe` directly. [Windows CI job](https://github.com/stalyx-meow/Stalium/actions/runs/47993932997/job/147232563717)

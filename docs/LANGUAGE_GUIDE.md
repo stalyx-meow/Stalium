@@ -2,7 +2,7 @@
 
 [简体中文](LANGUAGE_GUIDE.zh-CN.md) · [Compatibility policy](COMPATIBILITY.md)
 
-This manual covers the Stalium 0.1 compiler, from a first program to modules and native interoperability. Native `build` and `run` are supported on macOS ARM64 and Linux x86-64. The Windows x64 configuration supports front-end commands and IR inspection.
+This manual covers the Stalium 0.1 compiler, from a first program to modules and native interoperability. Native `build` and `run` are supported on macOS ARM64, Linux x86-64, and Windows x64. On Windows, `staliumc.exe build main.stl` writes `main.exe`. See the [Windows setup](../cmake/README.md#windows-x64).
 
 | Start here | Language manual | Reference |
 | --- | --- | --- |

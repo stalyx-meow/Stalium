@@ -2,7 +2,7 @@
 
 [English](LANGUAGE_GUIDE.md) · [版本兼容政策](COMPATIBILITY.md)
 
-本手册面向 Stalium 0.1 的使用者，从第一个程序讲到模块、异步任务与原生互操作。macOS ARM64 和 Linux x86-64 支持原生构建与执行。Windows x64 支持前端检查和 IR 查看。
+本手册面向 Stalium 0.1 的使用者，从第一个程序讲到模块、异步任务与原生互操作。macOS ARM64、Linux x86-64 和 Windows x64 支持原生构建与执行。在 Windows 上，`staliumc.exe build main.stl` 会生成 `main.exe`。 [Windows 构建环境](../cmake/README.md#windows-x64)
 
 | 从这里开始 | 语言专题 | 参考 |
 | --- | --- | --- |

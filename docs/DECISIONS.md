@@ -408,3 +408,18 @@ Class reference lifts reference fields to nullable values and wraps scalar
 fields in `Option`. General constructor flow analysis, inherited and
 Interface dispatch, and dependent associated type projections remain open.
 Unsupported operations receive a source diagnostic before native lowering.
+
+## DEC-040 — Windows x64 native toolchain
+
+On Windows x64, the external Clang backend targets
+`x86_64-pc-windows-msvc`. The driver uses the MSVC-compatible linker selected
+by CMake and links the COFF object with the runtime library from the same
+Stalium build. The linker resolves the Windows SDK and CRT libraries from
+the x64 developer environment. The compatibility stdio library provides
+the callable `printf` symbol used by generated IR.
+
+`build` defaults to the source path with its extension replaced by `.exe`.
+An explicit `-o` path is used as given. The driver stages the executable
+before publishing it. `run` executes the staged program and removes the
+staging directory afterward. The generated object retains the existing
+compiler stack maps and runtime root registration protocol.

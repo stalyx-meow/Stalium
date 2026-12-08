@@ -93,6 +93,12 @@ verify the same IR, set the host target and data layout, and emit an object
 with a native TargetMachine. The driver sends the object and Stalium runtime
 archive to clang for linking.
 
+On Windows x64, the external backend passes the `x86_64-pc-windows-msvc`
+target to Clang and passes the resulting COFF object and runtime library
+to the MSVC-compatible linker selected by CMake. The driver invokes both
+with the Win32 process API and publishes the staged PE executable only
+after linking succeeds.
+
 LLVM must remain behind a `stalium_llvm_backend` target and backend interface. Front-end libraries must not include LLVM headers.
 
 ## HIR and MIR
