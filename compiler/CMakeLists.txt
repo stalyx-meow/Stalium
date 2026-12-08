@@ -42,12 +42,15 @@ target_compile_definitions(staliumc PRIVATE
   STALIUM_LANGUAGE_VERSION="0.1.0"
   STALIUM_PACKAGE_COMPATIBILITY="0.1"
 )
-if(STALIUM_NATIVE_CLANG AND UNIX)
+if(STALIUM_NATIVE_AVAILABLE)
   add_dependencies(staliumc stalium_runtime)
   target_compile_definitions(staliumc PRIVATE
     STALIUM_NATIVE_CLANG="${STALIUM_NATIVE_CLANG}"
     STALIUM_NATIVE_RUNTIME="$<TARGET_FILE_NAME:stalium_runtime>"
   )
+  if(WIN32)
+    target_compile_definitions(staliumc PRIVATE STALIUM_NATIVE_LINKER=L"${CMAKE_LINKER}")
+  endif()
 endif()
 target_link_libraries(staliumc PRIVATE stalium_parser stalium_semantic stalium_codegen)
 target_compile_features(staliumc PRIVATE cxx_std_20)

@@ -1,5 +1,12 @@
 set(work "${CMAKE_CURRENT_BINARY_DIR}/native-cli")
 file(MAKE_DIRECTORY "${work}")
+set(executable "${work}/compiled app${CMAKE_EXECUTABLE_SUFFIX}")
+if(WIN32)
+  set(executable "${work}/compiled app.exe")
+  set(trap_status_pattern "^1$")
+else()
+  set(trap_status_pattern "^1[0-9][0-9]$")
+endif()
 
 function(expect command program status output diagnostic)
   execute_process(COMMAND "${COMPILER}" "${command}" "${work}/${program}.stl" ${ARGN}
@@ -128,8 +135,8 @@ fn main() { link: Link = Link(); println(link.data) }
 ]=])
 expect(build constructor-initialization-escape 1 "^$" "native code generation does not support class construction")
 
-expect(build valid 0 "^$" "^$" -o "${work}/compiled app")
-execute_process(COMMAND "${work}/compiled app" RESULT_VARIABLE result OUTPUT_VARIABLE out)
+expect(build valid 0 "^$" "^$" -o "${executable}")
+execute_process(COMMAND "${executable}" RESULT_VARIABLE result OUTPUT_VARIABLE out)
 if(NOT result STREQUAL "0" OR NOT out STREQUAL "hello\n13\n")
   message(FATAL_ERROR "Generated executable returned ${result} and emitted [${out}]")
 endif()
@@ -138,8 +145,8 @@ file(WRITE "${work}/exit.stl" "fn main() -> Int { return 7 }\n")
 expect(run exit 7 "^$" "^$")
 file(WRITE "${work}/unknown.stl" "fn main() { println(missing) }\n")
 expect(check unknown 1 "^$" "unknown.stl:1:21: error: unknown name")
-expect(build unknown 1 "^$" "unknown name" -o "${work}/compiled app")
-execute_process(COMMAND "${work}/compiled app" RESULT_VARIABLE result OUTPUT_VARIABLE out)
+expect(build unknown 1 "^$" "unknown name" -o "${executable}")
+execute_process(COMMAND "${executable}" RESULT_VARIABLE result OUTPUT_VARIABLE out)
 if(NOT result STREQUAL "0" OR NOT out STREQUAL "hello\n13\n")
   message(FATAL_ERROR "Failed build did not preserve the executable")
 endif()
@@ -323,7 +330,7 @@ foreach(index IN ITEMS -1 1)
   file(WRITE "${work}/bounds.stl" "fn main() { println([1][${index}]) }\n")
   execute_process(COMMAND "${COMPILER}" run "${work}/bounds.stl"
     RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-  if(NOT trap_status MATCHES "^1[0-9][0-9]$" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
+  if(NOT trap_status MATCHES "${trap_status_pattern}" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
     message(FATAL_ERROR "Array bounds failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
   endif()
 endforeach()
@@ -443,7 +450,7 @@ fn main() { const table = {"one": 1}; println(table["two"]) }
 ]=])
 execute_process(COMMAND "${COMPILER}" run "${work}/missing-map-key.stl"
   RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-if(NOT trap_status MATCHES "^1[0-9][0-9]$" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
+if(NOT trap_status MATCHES "${trap_status_pattern}" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
   message(FATAL_ERROR "Map missing-key failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
 endif()
 file(WRITE "${work}/algebraic.stl" [=[
@@ -825,7 +832,7 @@ fn main() { println(power(2, -1)) }
 ]=])
 execute_process(COMMAND "${COMPILER}" run "${work}/negative-exponent.stl"
   RESULT_VARIABLE trap_status OUTPUT_VARIABLE trap_output ERROR_VARIABLE trap_error)
-if(NOT trap_status MATCHES "^1[0-9][0-9]$" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
+if(NOT trap_status MATCHES "${trap_status_pattern}" OR NOT trap_output STREQUAL "" OR NOT trap_error STREQUAL "")
   message(FATAL_ERROR "Negative exponent failure: exit ${trap_status}, stdout=[${trap_output}], stderr=[${trap_error}]")
 endif()
 

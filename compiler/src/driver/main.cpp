@@ -187,11 +187,15 @@ int compile_file(std::string_view command, std::string_view path,
     auto destination = output;
     if (command == "build" && !destination) {
         auto executable = inputPath;
+#ifdef _WIN32
+        executable.replace_extension(".exe");
+#else
         if (executable.has_extension()) {
             executable.replace_extension();
         } else {
             executable += ".out";
         }
+#endif
         destination = std::move(executable);
     }
     if (destination && std::ranges::any_of(program.modules, [&](const auto &module) {
