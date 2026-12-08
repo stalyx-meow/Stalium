@@ -1,11 +1,13 @@
 set(work "${CMAKE_CURRENT_BINARY_DIR}/native-cli")
 file(MAKE_DIRECTORY "${work}")
-set(executable "${work}/compiled app${CMAKE_EXECUTABLE_SUFFIX}")
 if(WIN32)
   set(executable "${work}/compiled app.exe")
   set(trap_status_pattern "^1$")
+  set(newline_hex "0d0a")
 else()
+  set(executable "${work}/compiled app")
   set(trap_status_pattern "^1[0-9][0-9]$")
+  set(newline_hex "0a")
 endif()
 
 function(expect command program status output diagnostic)
@@ -201,13 +203,13 @@ fn main() {
 }
 ]=])
 expect(run literals 0 "^🙂\n6.25\n$" "^$")
-file(WRITE "${work}/nul.stl" [=[
+file(WRITE "${work}/embedded-zero.stl" [=[
 fn main() { println("A\0B"); println("é\u{1F642}") }
 ]=])
-execute_process(COMMAND "${COMPILER}" run "${work}/nul.stl"
-  RESULT_VARIABLE result OUTPUT_FILE "${work}/nul.out" ERROR_VARIABLE err)
-file(READ "${work}/nul.out" bytes HEX)
-if(NOT result STREQUAL "0" OR NOT bytes STREQUAL "4100420ac3a9f09f99820a" OR NOT err STREQUAL "")
+execute_process(COMMAND "${COMPILER}" run "${work}/embedded-zero.stl"
+  RESULT_VARIABLE result OUTPUT_FILE "${work}/embedded-zero.out" ERROR_VARIABLE err)
+file(READ "${work}/embedded-zero.out" bytes HEX)
+if(NOT result STREQUAL "0" OR NOT bytes STREQUAL "410042${newline_hex}c3a9f09f9982${newline_hex}" OR NOT err STREQUAL "")
   message(FATAL_ERROR "Embedded-zero run: exit=${result}, bytes=${bytes}, stderr=[${err}]")
 endif()
 file(WRITE "${work}/mixed.stl" "fn main() { println(1 + 2.0) }\n")
