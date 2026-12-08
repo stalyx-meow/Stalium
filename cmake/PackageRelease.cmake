@@ -36,5 +36,6 @@ if(NOT output STREQUAL "Hello, Stalium!\n")
   message(FATAL_ERROR "Unexpected output from the packaged compiler's program: [${output}]")
 endif()
 file(SHA256 "${archive}" digest)
-file(WRITE "${archive}.sha256" "${digest}  ${archive_name}\n")
+file(CONFIGURE OUTPUT "${archive}.sha256" CONTENT "${digest}  ${archive_name}\n"
+  NEWLINE_STYLE UNIX)
 message(STATUS "Verified ${archive_name}: ${digest}")

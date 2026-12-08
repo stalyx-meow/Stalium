@@ -8,6 +8,18 @@ Stalium is a statically and strongly typed general-purpose language for systems 
 
 **Platforms**　macOS ARM64, Linux x86-64, and Windows x64 support native build and execution. Windows builds use LLVM Clang and the MSVC x64 toolchain. [Release verification](PROGRESS.md) · [Compatibility policy](docs/COMPATIBILITY.md)
 
+### Download Stalium
+
+Download the **0.1.0 preview** for your platform. Each ZIP contains `staliumc`, its matching runtime library, and a sample program. [Release notes and SHA-256 checksums](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1)
+
+| Platform | Download | Native build tools |
+| --- | --- | --- |
+| macOS ARM64 (Apple Silicon) | [ZIP](https://github.com/stalyx-meow/Stalium/releases/download/v0.1.0-preview.1/stalium-macos-arm64.zip) | macOS 26 or later and Xcode Command Line Tools |
+| Linux x86-64 | [ZIP](https://github.com/stalyx-meow/Stalium/releases/download/v0.1.0-preview.1/stalium-linux-x64.zip) | Clang and C++ linker libraries. Built on Ubuntu 24.04 |
+| Windows x64 | [ZIP](https://github.com/stalyx-meow/Stalium/releases/download/v0.1.0-preview.1/stalium-windows-x64.zip) | LLVM Clang and the Visual Studio x64 C++ build tools with Windows SDK |
+
+After extracting the ZIP, keep `bin` and `lib` together. Run `./bin/staliumc run examples/hello.stl` on macOS or Linux. On Windows, use `bin\staliumc.exe run examples\hello.stl` from an x64 Native Tools Command Prompt with `clang.exe` on `PATH`.
+
 ### Quick start
 
 Build from source with a C++20 compiler, CMake 3.25 or later, and Ninja. Native execution also needs host Clang. [Build and offline dependency instructions](cmake/README.md)

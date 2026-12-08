@@ -2,6 +2,28 @@
 
 Last updated: 2026-12-08.
 
+## Cross-platform binary downloads
+
+ST-095 installs the portable compiler and its runtime into a distribution
+directory, adds an example and a usage note, and produces a ZIP with a
+SHA-256 file. The portable driver resolves external tools through `PATH`
+so downloads can use the receiving system's Clang and linker.
+
+`cmake --preset release -DSTALIUM_REQUIRE_NATIVE=ON -DSTALIUM_PORTABLE_TOOLCHAIN=ON`,
+`cmake --build --preset release --parallel 4`, and
+`ctest --preset release --output-on-failure --no-tests=error -j4` passed on
+all three CI platforms. On each runner, `cmake -P cmake/PackageRelease.cmake`
+with the build, output and platform arguments extracted the package, built the
+bundled example and checked its output. The three downloaded CI ZIPs passed
+`unzip -tq` and SHA-256 verification. The original Windows checksum
+used CRLF. Its release checksum uses LF with the same digest, and the
+packaging script now emits LF on every platform.
+
+The package job's commit is `e6738b2`. The macOS binary declares macOS 26
+as its deployment target. The Linux binary was built on Ubuntu 24.04; the
+downloaded Windows compiler was identified as PE32+ x86-64.
+[Preview release](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1) · [Three-platform CI](https://github.com/stalyx-meow/Stalium/actions/runs/47996631371)
+
 ## Windows x64 native toolchain
 
 ST-094 adds Windows native linking and execution to the external Clang

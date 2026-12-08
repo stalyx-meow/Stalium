@@ -81,6 +81,20 @@ compiler under `bin` and its matching runtime archive under `lib`. Keep both
 directories together when moving the installation on the same host. The
 native driver still invokes the host Clang selected at configure time.
 
+To reproduce a portable CI package, configure the Release preset with
+`-DSTALIUM_REQUIRE_NATIVE=ON -DSTALIUM_PORTABLE_TOOLCHAIN=ON`. After building,
+run the packaging script with the platform name from the CI matrix
+(`macos-arm64`, `linux-x64`, or `windows-x64`).
+
+```sh
+cmake -DBUILD_DIR=build/release -DPACKAGE_DIR=build/dist -DPLATFORM=linux-x64 -P cmake/PackageRelease.cmake
+```
+
+The packaged compiler finds its matching runtime relative to its executable
+and resolves external build tools through the receiving system's `PATH`.
+The packaging script extracts the ZIP, compiles and runs the bundled example,
+and writes an SHA-256 checksum.
+
 The release CI workflow runs native build, execution and conformance on
 macOS ARM64, Linux x64, and Windows x64. The Windows job also runs the
 generated `.exe` directly. The macOS job compares clean builds and verifies

@@ -8,6 +8,18 @@ Stalium 是一门静态强类型的通用编程语言，面向系统软件和通
 
 **平台支持**　macOS ARM64、Linux x86-64 和 Windows x64 支持原生构建与运行。Windows 使用 LLVM Clang 和 MSVC x64 工具链。 [发布验证](PROGRESS.md) · [版本兼容政策](docs/COMPATIBILITY.md)
 
+### 下载 Stalium
+
+按平台下载 **0.1.0 预览版**。每个 ZIP 内含 `staliumc`、配套运行时库和示例程序。 [发布说明与 SHA-256 校验文件](https://github.com/stalyx-meow/Stalium/releases/tag/v0.1.0-preview.1)
+
+| 平台 | 下载 | 原生编译所需工具 |
+| --- | --- | --- |
+| macOS ARM64（Apple 芯片） | [ZIP](https://github.com/stalyx-meow/Stalium/releases/download/v0.1.0-preview.1/stalium-macos-arm64.zip) | macOS 26 或更新版本，以及 Xcode Command Line Tools |
+| Linux x86-64 | [ZIP](https://github.com/stalyx-meow/Stalium/releases/download/v0.1.0-preview.1/stalium-linux-x64.zip) | Clang 和 C++ 链接工具及库。此包在 Ubuntu 24.04 上构建 |
+| Windows x64 | [ZIP](https://github.com/stalyx-meow/Stalium/releases/download/v0.1.0-preview.1/stalium-windows-x64.zip) | LLVM Clang、Visual Studio x64 C++ 构建工具和 Windows SDK |
+
+解压后，把 `bin` 和 `lib` 留在同一目录下。在 macOS 或 Linux 上运行 `./bin/staliumc run examples/hello.stl`。在 Windows 上，打开 x64 Native Tools Command Prompt，确认能从 `PATH` 找到 `clang.exe`，再运行 `bin\staliumc.exe run examples\hello.stl`。
+
 ### 快速上手
 
 准备 C++20 编译器、CMake 3.25 或更新版本及 Ninja。原生运行还需要主机 Clang。 [构建与离线依赖](cmake/README.md)
